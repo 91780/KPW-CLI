@@ -8,6 +8,10 @@ import sys
 import tempfile
 import time
 
+# CTest captures Python output on Windows, where inherited pipes may default to CP1252.
+sys.stdout.reconfigure(encoding="utf-8")
+sys.stderr.reconfigure(encoding="utf-8")
+
 EXE = str(Path(sys.argv[1]).resolve())
 HP = re.compile(r"\b([AB])：HP (-?\d+)/")
 OWN = re.compile(r"你的手牌（\d+）:([^\r\n]+)")
