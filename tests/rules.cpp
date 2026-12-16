@@ -32,6 +32,20 @@ static void ready(Game& g,int n=3) {for(int i=0;i<n;++i){hand(g,0,Kind::Attack1)
 int main() {
     using Test=std::pair<const char*,std::function<void()>>;
     std::vector<Test> tests{
+    {"The public match log keeps its earliest entries and supports bounded pages",[]{
+        auto g=board();
+        for(int n=1;n<=140;++n)g.say("战报测试第 "+std::to_string(n)+" 条");
+        const auto latest=g.battleLog("log"), oldest=g.battleLog("log 18");
+        check(latest.find("第 1 / 18 页")!=std::string::npos&&
+              latest.find("战报测试第 140 条")!=std::string::npos&&
+              latest.find("战报测试第 1 条")==std::string::npos,"default page is bounded to recent events");
+        check(oldest.find("战报测试第 1 条")!=std::string::npos&&
+              oldest.find("战报测试第 4 条")!=std::string::npos&&
+              oldest.find("战报测试第 5 条")==std::string::npos,"the earliest events remain accessible after 100 new ones");
+        bool rejected=false;
+        try{g.battleLog("log 19");}catch(const std::runtime_error&){rejected=true;}
+        check(rejected&&g.events.size()==140,"invalid pages do not change the log");
+    }},
     {"Preview separates dual attack, preserves live state and active marker",[]{
         auto g=board(Phase::Play); ready(g,1);
         int dual=hand(g,0,Kind::Dual2);
@@ -88,6 +102,33 @@ int main() {
               "no enemy hidden card or speculative damage while guess is unresolved");
         check(g.p[1].guessReady&&g.pending.player==-1&&g.view(0)==mine&&g.view(1)==theirs&&g.events==events,
               "preview does not open or consume the real guess");
+    }},
+    {"Preview reports cleanup and public cherries separately from final-card HP",[]{
+        auto g=board(Phase::Play);
+        const int last=hand(g,0,Kind::Attack1), secret=hand(g,1,Kind::Dual3);
+        g.p[0].cherry=1; g.p[1].cherry=2;
+        const auto beforeA=g.view(0), beforeB=g.view(1); const auto rng=g.rng;
+        const auto r=g.act(0,"preview "+id(last)); check(r.ok,"last-card preview");
+        check(r.message.find("预览（尚未出牌）\n你：当前 HP 120，预计 HP 120\n对手：当前 HP 120，预计 HP 110")!=std::string::npos,
+              "public cherry damage is not part of the current final-card HP");
+        check(r.message.find("将进入轮末整理")!=std::string::npos &&
+              r.message.find("轮末待结算的樱桃炸弹：你 1 枚，对手 2 枚")!=std::string::npos,
+              "cleanup and existing cherries are separately disclosed");
+        check(r.message.find(info(g.cards[secret].kind).name)==std::string::npos &&
+              g.view(0)==beforeA && g.view(1)==beforeB && g.rng==rng &&
+              g.phase==Phase::Play && g.p[0].cherry==1 && g.p[1].cherry==2,
+              "preview leaks no private hand, and changes no live state");
+        g.p[1].guessReady=true;
+        const auto guess=g.act(0,"preview "+id(last));
+        check(guess.ok && guess.message.find("预计 HP 待猜牌后结算")!=std::string::npos &&
+              guess.message.find("将进入轮末整理")==std::string::npos &&
+              guess.message.find("轮末待结算的樱桃炸弹")==std::string::npos,
+              "unresolved guess has no advance cleanup commitment");
+        g.p[1].guessReady=false; hand(g,0,Kind::Defense2);
+        const auto ongoing=g.act(0,"preview "+id(last));
+        check(ongoing.ok && ongoing.message.find("将进入轮末整理")==std::string::npos &&
+              ongoing.message.find("轮末待结算的樱桃炸弹")==std::string::npos,
+              "non-final hand card has no cleanup reminder");
     }},
     {"Preview scrolls long details without moving HP and controls",[]{
         CardPicker picker;

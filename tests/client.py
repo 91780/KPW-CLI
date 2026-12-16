@@ -94,7 +94,7 @@ assert f"B：HP {after_hit}/" in text
 assert "回复 " in text and "轮到 A 出牌。" in text
 print(f"local complete: seed={seed}; A final {a} ({attack_name}); B HP {before_hp} -> {after_hit}; B final {b} ({defense_name})")
 
-def terminal_client(binary, seed, script):
+def terminal_client(binary, seed, script, *, columns=96, rows=28):
     """Run a local game through a real PTY (Windows is covered by pipe tests)."""
     if os.name == "nt":
         return
@@ -108,7 +108,7 @@ def terminal_client(binary, seed, script):
 
     master, slave = pty.openpty()
     try:
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 96, 0, 0))
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
         try:
             proc = subprocess.Popen(
                 [str(binary), "--local", "--seed", str(seed)], stdin=slave, stdout=slave, stderr=slave,
@@ -217,7 +217,7 @@ def arrow_game(send, expect):
 
 terminal_client(EXE, seed, arrow_game)
 
-def keyboard_feedback(send, expect):
+def keyboard_feedback(send, expect, *, compact=False):
     """Replay the Linux playtest, including the small terminal and cross-zone selection."""
     def command(command, seat):
         send(command + "\r")
@@ -287,12 +287,37 @@ def keyboard_feedback(send, expect):
     assert "[√] 37 " in returned, returned
     press("\r", "A")
     send("\r")
-    handoff("B")
+    b_play = handoff("B")
     choose(69, "手牌", "B")
     hero = press("\x1b[B", "B")
     assert " > 2 科学家" in hero, hero
     assigned = press(" ", "B")
     assert "2技能牌 → 科学家（反转并重算对手上一回合的第二批出牌）" in assigned, assigned
+    if compact:
+        import unicodedata
+        frame = assigned.split("\x1b[2J")[-1] + "B> "
+        frame = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", frame).replace("\r", "")
+        display = frame.splitlines()
+        def combined_width(line):
+            return sum(0 if unicodedata.combining(ch) else
+                       2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+                       for ch in line.expandtabs(8))
+        height = sum(max(1, (combined_width(line) + 79) // 80) for line in display)
+        assert height <= 24, (height, frame)
+        assert "第 1 轮，第 2 回合" in frame, frame
+        assert set(dict(HP.findall(frame))) == {"A", "B"}, frame
+        assert dict(HP.findall(frame)) == dict(HP.findall(b_play)), frame
+        assert re.search(r"B[^\n]*←[^\n]*当前出牌", frame), frame
+        assert "2技能牌 → 科学家" in frame and "[手牌]" in frame, frame
+        report = next((i for i, line in enumerate(display) if "最近结算" in line), None)
+        assert report is not None, frame
+        if report is not None:
+            events = []
+            for line in display[report + 1:]:
+                if not line.startswith("  "):
+                    break
+                events.append(line)
+            assert len(events) <= 4, events
     press("u", "B")
     send("end\r")
     handoff("A")
@@ -316,13 +341,27 @@ def keyboard_feedback(send, expect):
     assert dict(HP.findall(applied)) == {"A": "-5", "B": "25"}, applied
     cleanup = command("discard 57", "A")
     assert "如果还有下一轮，由 B 先手" in cleanup and "下轮先手 B" not in cleanup
+    if compact:
+        assert "Ctrl+G" in cleanup and "完成整理" in cleanup
+        send("log\r")
+        expect("公开战报（第 1 /")
+        expect("回车返回牌桌")
+        time.sleep(1.2)  # leave the log page open through a refresh tick
+        send("log 2\r")
+        older = expect("公开战报（第 2 /")
+        assert "最近结算（完整战报：log）：" not in older, older
+        expect("回车返回牌桌")
+        send("\r")
+        expect("完成整理")
+        expect("A> ")
     send("done\r")
     handoff("B")
-    send("done\r")
+    send("\x07" if compact else "done\r")
     expect("结果：B 获胜。")
-    print("local PTY 96x28: draw shortcut, Eggplant and Copy targets, preserved hand + protection, skill binding, short defense preview, full result")
+    print("local PTY 80x24: normal selection fits, done and Ctrl+G finish cleanup, B still wins" if compact else "local PTY 96x28: draw shortcut, Eggplant and Copy targets, preserved hand + protection, skill binding, short defense preview, full result")
 
 terminal_client(EXE, 167, keyboard_feedback)
+terminal_client(EXE, 167, lambda send, expect: keyboard_feedback(send, expect, compact=True), columns=80, rows=24)
 
 def keyboard_steal(send, expect):
     """The target screen must not show or accept private opponent card identities."""
