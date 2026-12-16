@@ -25,6 +25,14 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Run rules and full local and TCP games
         run: ctest --test-dir build -C Release --output-on-failure --verbose
+      - name: Bind smoke child std handles to the pseudo-console
+        run: |
+          $path = 'KPW-CLI-v1.2-live-source/tests/windows_live.cpp'
+          $s = [IO.File]::ReadAllText((Resolve-Path $path))
+          $old = 'si.StartupInfo.cb = sizeof(si);'
+          if (!$s.Contains($old)) { throw 'ConPTY fixture patch anchor missing' }
+          $s = $s.Replace($old, ($old + [Environment]::NewLine + '            si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;'))
+          [IO.File]::WriteAllText((Resolve-Path $path), $s, [Text.UTF8Encoding]::new($false))
       - name: Run actual Windows ConPTY keyboard smoke
         shell: cmd
         run: |
