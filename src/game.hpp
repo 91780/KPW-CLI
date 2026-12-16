@@ -20,8 +20,8 @@ struct Card { Kind original=Kind::Attack1, kind=Kind::Attack1; bool revealed=fal
 struct HeroSlot { Hero hero=Hero::Warrior; bool alive=true; int egg=0; }; // Slot number is vector offset + 1. egg=0 means original.
 struct CardInfo { const char* name; int copies, level; };
 struct Result { bool ok; std::string message; };
-struct Strike { int to, amount; Damage type; }; // Damage expected before shields.
-struct ReplayDelta { std::array<int,2> hp{0,0}; std::array<int,2> shields{0,0}; };
+struct Strike { int to, amount; Damage type; std::string source{}; }; // Damage expected before shields.
+struct ReplayDelta { std::array<int,2> hp{0,0}; std::array<int,2> shields{0,0}; std::array<int,2> attack{0,0}; std::array<int,2> restoredAttack{0,0}; };
 struct FinalCard { Kind kind; bool upgraded=false, doubled=false; };
 struct FinalRecord { int player=-1; std::vector<FinalCard> cards; ReplayDelta original; bool redirected=false; };
 struct PendingFinal { int player=-1; std::vector<FinalCard> oldCards,newCards; std::vector<Kind> guessChoices; bool delayNew=false; int guessIndex=-1; };
@@ -33,7 +33,7 @@ struct Player {
     bool guessReady=false, blockSkill=false, wizardReady=false; // wizard effect owned by its caster
     int wizardDamage=0, wizardCastTurn=-1, cherry=0;
     int pending8848=0, pendingRevenge=0;
-    bool effectUsed=false;
+    bool effectUsed=false, playedThisTurn=false;
     std::array<std::array<bool,3>,4> skillFired{};
     std::array<bool,24> playedKind{};
     std::vector<int> hand, protection, pearlUntil;
@@ -77,6 +77,10 @@ public:
     std::vector<int> deck, discard; // top deck is .back()
     std::vector<std::string> events; // public safe messages only
     PendingFinal pending;
+    // Filled only on an action-preview copy; never part of a live match.
+    bool previewing=false;
+    std::array<std::vector<std::string>,2> previewEvents;
+    void notePreview(int,std::string);
     // Previous actual final is stored per actor and valid only when it's the immediately preceding turn, including across rounds.
     std::array<FinalRecord,2> lastFinal;
     std::array<int,2> lastFinalTurn{-1,-1};
@@ -109,7 +113,7 @@ public:
     void checkInvariants() const;
 
     // Combat, defined in combat.cpp.
-    void heal(int,int,std::string_view);
+    void heal(int,int,std::string_view,std::string_view previewSource={});
     void setHP(int,int,std::string_view);
     void hurt(int,int,Damage,std::string_view); // one independent incoming injury
     void hurtGroup(const std::vector<Strike>&,std::string_view); // one shield per target, non-code portions combined

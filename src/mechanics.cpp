@@ -111,6 +111,7 @@ void Game::offerOrPlayPearlPill(int player,int id,const std::vector<std::string>
         throw std::runtime_error("对手上一回合打过灵珠。输入 use 魔丸牌号 single 费用牌号，付费后查看并选一张对手保护牌；输入 use 魔丸牌号 single 则不取牌。");
     }
     useUp(player,id);
+    p[player].playedThisTurn=true;
     if (kind==Kind::Pill) { startPill(player,rest); return; }
     p[player].pearlUntil.push_back(round+1);
     p[player].lastPearlTurn=turn;
@@ -126,6 +127,7 @@ void Game::completeCombo(int player,bool combined) {
     if (!combined) { offerOrPlayPearlPill(player,firstCard,{"single"}); return; }
     useUp(player,firstCard);
     useUp(player,secondCard);
+    p[player].playedThisTurn=true;
     say(p[player].name+"一并打出灵珠与魔丸；两张牌各自的效果不发动。");
     hurt(1-player,50,Damage::Code,"灵珠与魔丸");
     afterAction(player);
@@ -230,6 +232,8 @@ void Game::useMechanic(int player,int id,const std::vector<std::string>& args) {
         p[player].heroes.push_back({model.hero,true,id});
         say(p[player].name+"的变身茄子变成临时"+heroName(model.hero)+"。");
     } else throw std::runtime_error("这张牌不在最终出牌之前单独使用。");
+    // Pure transformation is not an actual first-batch card play in v1.2.
+    if (kind!=Kind::Copy && kind!=Kind::Eggplant) p[player].playedThisTurn=true;
     afterAction(player);
 }
 
@@ -271,7 +275,10 @@ void Game::useSkill(int player,int id,int slot,const std::vector<std::string>& a
     require_mech(!((hero==Hero::Warrior && skill!=2) || (hero==Hero::Priest && skill==1)),
                  "这项技能只能随最终出牌使用。");
     requireArgCount(args,0,hero==Hero::Wizard && skill==3 ? 3 : 0);
-    if (!consumeSkill(player,id,slot)) { afterAction(player); return; }
+    const bool effect=consumeSkill(player,id,slot);
+    // A legal skill card counts as played even if its effect was blocked or repeated.
+    p[player].playedThisTurn=true;
+    if (!effect) { afterAction(player); return; }
     const int opponent=1-player;
     if (hero==Hero::Warrior) {
         for (const int c : p[opponent].hand) cards[c].revealed=true;

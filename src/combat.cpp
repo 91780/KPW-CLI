@@ -32,15 +32,23 @@ void reduce_watch(Game& g,int victim,int amount) {
     if(w.wizardReady) w.wizardDamage=std::max(0,w.wizardDamage-amount);
 }
 }
-void Game::heal(int who,int amount,std::string_view reason) {
+void Game::heal(int who,int amount,std::string_view reason,std::string_view previewSource) {
     if(amount<=0) return;
     auto& q=p[who];
     const int actual=std::min(amount,std::max(0,maxHP-q.hp));
     q.hp+=actual;
+    if(previewing) {
+        const auto source=previewSource.empty()?reason:previewSource;
+        const bool block=source.find("抵御")!=std::string_view::npos;
+        notePreview(who,std::string(source)+(block?"：抵御 "+std::to_string(amount)+" 点伤害，补回 ":"：回复 ")
+            +std::to_string(actual)+" 点 HP"+(actual<amount?"（受 HP 上限限制）。":"。"));
+    }
     say(q.name+" "+std::string(reason)+"，回复 "+std::to_string(actual)+" 点 HP。");
 }
 void Game::setHP(int who,int amount,std::string_view reason) {
+    const int before=p[who].hp;
     p[who].hp=std::min(amount,maxHP);
+    if(previewing) notePreview(who,std::string(reason)+"：HP "+std::to_string(before)+" → "+std::to_string(p[who].hp)+"。");
     say(p[who].name+" "+std::string(reason)+"，HP 改为 "+std::to_string(p[who].hp)+"。");
 }
 void Game::hurt(int who,int amount,Damage type,std::string_view why) { hurtGroup({{who,amount,type}},why); }
@@ -49,18 +57,30 @@ void Game::hurtGroup(const std::vector<Strike>& damage,std::string_view why) {
     for(auto s:damage) if(s.amount>0) {
         if(s.type!=Damage::Code) shared[s.to]+=s.amount;
     }
+    const auto source=[&](const Strike& s) { return s.source.empty()?why:std::string_view(s.source); };
     bool blocked[2]{};
     for(int i=0;i<2;++i) if(shared[i] && p[i].shield>0) {
         --p[i].shield; blocked[i]=true;
+        if(previewing) {
+            std::string pieces;
+            for(const auto& s:damage) if(s.amount>0 && s.to==i && s.type!=Damage::Code) {
+                if(!pieces.empty()) pieces+="、";
+                pieces+=std::string(source(s))+" "+std::to_string(s.amount)+" 点";
+            }
+            notePreview(i,"牧师献祭：一次抵御 "+std::to_string(shared[i])+" 点伤害（"+pieces+"），不扣 HP。");
+        }
         say(p[i].name+" 用一次牧师献祭抵御 "+std::to_string(shared[i])+" 点伤害。");
     }
     for(auto s:damage) if(s.amount>0 && !(blocked[s.to]&&s.type!=Damage::Code)) {
         auto& q=p[s.to];
         q.hp-=s.amount;
+        if(previewing) notePreview(s.to,std::string(source(s))+"：伤害 "+std::to_string(s.amount)+" 点，扣 "+std::to_string(s.amount)+" 点 HP。");
         if(s.type==Damage::Attack) q.incomingAttack+=s.amount;
         if(s.type==Damage::Mechanic) q.incomingMechanic+=s.amount;
         auto& caster=p[1-s.to];
-        if(caster.wizardReady) caster.wizardDamage+=s.amount;
+        // The final 1.2 rules exclude cherry bombs regardless of when they explode.
+        if(caster.wizardReady && !(s.type==Damage::Code && why=="樱桃炸弹"))
+            caster.wizardDamage+=s.amount;
         say(q.name+" "+std::string(why)+"，扣 "+std::to_string(s.amount)+" 点 HP。");
     }
 }
@@ -166,7 +186,8 @@ void Game::submitFinal(int who,const std::vector<std::string>& args) {
     p[who].delayed.clear();
     pending.newCards=std::move(base);
     pending.delayNew=delayCount!=0;
-    for(auto c:pending.oldCards) pending.guessChoices.push_back(c.kind);
+    // U02: the old effects still resolve first, but the guessing target must be
+    // a new attack/defense submitted in this second batch.
     for(auto c:pending.newCards) pending.guessChoices.push_back(c.kind);
     if(p[1-who].guessReady) {
         if(pending.guessChoices.size()==1) {pending.guessIndex=0; phase=Phase::Guess;}
@@ -201,8 +222,8 @@ ReplayDelta Game::applyFinalCards(int who,const std::vector<FinalCard>& f,int au
         std::array<int,2> hitsFromFinal{};
         for(auto hit:hits) hitsFromFinal[hit.to]+=hit.amount;
         if(withAux) {
-            if(auxAtt) hits.push_back({1-who,auxAtt,Damage::Attack});
-            if(auxMech) hits.push_back({1-who,auxMech,Damage::Mechanic});
+            if(auxAtt) hits.push_back({1-who,auxAtt,Damage::Attack,previewing?"两败俱伤":""});
+            if(auxMech) hits.push_back({1-who,auxMech,Damage::Mechanic,previewing?"8848":""});
         }
         hurtGroup(hits,"结算攻势");
         for(int i=0;i<2;++i) {
@@ -211,8 +232,10 @@ ReplayDelta Game::applyFinalCards(int who,const std::vector<FinalCard>& f,int au
             const int shieldUsed = beforeShield[i]-p[i].shield;
             // Where a shield also stops an independent effect, that effect still consumes
             // the shield if the final attack is later reversed.
-            if(shieldUsed==0) res.hp[i]+=p[i].hp-beforeHP[i]+hadAux;
-            else if(hadAux==0) res.shields[i]-=shieldUsed;
+            if(shieldUsed==0) {
+                res.hp[i]+=p[i].hp-beforeHP[i]+hadAux;
+                res.attack[i]+=hitsFromFinal[i];
+            } else if(hadAux==0) res.shields[i]-=shieldUsed;
         }
         hits.clear();
         if(withAux) auxAtt=auxMech=0;
@@ -220,8 +243,14 @@ ReplayDelta Game::applyFinalCards(int who,const std::vector<FinalCard>& f,int au
     for(auto card:f) {
         if(isAttack(card.kind)) {
             const auto v=attack_values(card);
-            hits.push_back({1-who,v.first,Damage::Attack});
-            if(v.second) hits.push_back({who,v.second,Damage::Attack});
+            std::string label;
+            if(previewing) {
+                label=info(card.kind).name;
+                if(card.upgraded) label+="（升级）";
+                if(card.doubled) label+="（效果二倍）";
+            }
+            hits.push_back({1-who,v.first,Damage::Attack,label});
+            if(v.second) hits.push_back({who,v.second,Damage::Attack,previewing?label+"自伤":label});
         } else if(isDefense(card.kind)) {
             if(!hits.empty()) commit(true);
             auto& target=p[who];
@@ -233,11 +262,14 @@ ReplayDelta Game::applyFinalCards(int who,const std::vector<FinalCard>& f,int au
             const int stopped=std::min(capacity,target.incomingAttack+target.incomingMechanic);
             const int attacked=std::min(stopped,target.incomingAttack);
             target.incomingAttack-=attacked;
+            res.restoredAttack[who]+=attacked;
             target.incomingMechanic-=stopped-attacked;
             reduce_watch(*this,who,stopped);
-            heal(who,stopped,info(card.kind).name);
+            const auto cardName=previewing?std::string(info(card.kind).name)+(card.upgraded?"（升级）":""):std::string{};
+            if(!stopped && previewing) notePreview(who,cardName+"：没有可抵御的伤害。");
+            heal(who,stopped,info(card.kind).name,previewing?cardName+"抵御":"");
             const int beforeHeal=target.hp;
-            heal(who,card.upgraded?restoreUp[r]:restore[r],"防守牌额外回复");
+            heal(who,card.upgraded?restoreUp[r]:restore[r],"防守牌额外回复",previewing?cardName+"额外回血":"");
             target.incomingAttackHealed+=target.hp-beforeHeal;
             res.hp[who]+=target.hp-start;
         }
@@ -275,11 +307,16 @@ void Game::replayFinal(int who) {
         auto& q=p[i];
         const auto d=last.original.hp[i];
         const auto s=last.original.shields[i];
-        if(d<0) {
-            heal(i,-d,"科学家的2技能撤销原伤害");
-            q.incomingAttack=std::max(0,q.incomingAttack+d);
-            reduce_watch(*this,i,-d);
-        } else if(d>0) setHP(i,q.hp-d,"科学家的2技能撤销原回复");
+        if(d<0) heal(i,-d,"科学家的2技能撤销原伤害");
+        else if(d>0) setHP(i,q.hp-d,"科学家的2技能撤销原回复");
+        // Updating the injury ledger must not use the net HP change: an old defense
+        // and a current attack may both have resolved in the same submission.
+        const int attack=last.original.attack[i];
+        q.incomingAttack=std::max(0,q.incomingAttack-attack);
+        if(p[1-i].wizardCastTurn<=lastFinalTurn[1-who])
+            reduce_watch(*this,i,attack);
+        // A prior defender has already ended their turn. Do not revive a spent
+        // incoming-attack window for them when undoing the old defense.
         q.shield-=s;
     }
     applyFinalCards(who,last.cards);
