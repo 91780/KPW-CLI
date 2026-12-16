@@ -32,6 +32,8 @@ jobs:
           $old = 'si.StartupInfo.cb = sizeof(si);'
           if (!$s.Contains($old)) { throw 'ConPTY fixture patch anchor missing' }
           $s = $s.Replace($old, ($old + [Environment]::NewLine + '            si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;'))
+          $s = $s.Replace('seat + "> "', 'seat + ">"').Replace('"A> "', '"A>"')
+          $s = $s.Replace('    pass(ui, ui.send("1\r"), "A");', '    ui.contains(ui.send(down), "> 2"); ui.contains(ui.send(up), "> 1"); pass(ui, ui.send(enter), "A");')
           [IO.File]::WriteAllText((Resolve-Path $path), $s, [Text.UTF8Encoding]::new($false))
       - name: Run actual Windows ConPTY keyboard smoke
         shell: cmd
