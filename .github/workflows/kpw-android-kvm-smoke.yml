@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 18
     steps:
-      - name: Rebuild public source and test on Android 14 x86-64
+      - name: Rebuild and exercise the embedded keyboard and two-finger zoom
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -47,9 +47,9 @@ jobs:
             exit 1
           fi
           curl --fail --silent --show-error --location --retry 2 --max-time 60 \
-            https://raw.githubusercontent.com/91780/KPW-CLI/b57efb2d16ead9cffecc0114bfb09cafd0902886/KPW-CLI-v1.2-Android-source.zip \
+            https://raw.githubusercontent.com/91780/KPW-CLI/796324a354aae047bcda42ecca1c3cd0894b3aa3/KPW-CLI-v1.2-Android-test.2-source.zip \
             --output "$tmp/source.zip"
-          echo "2ae279e8ec7ef0a3e170088e7b5ed3471870d611917e0d695884c766a338a3d7  $tmp/source.zip" | sha256sum --check
+          echo "0388e83f8cc402b7df3c67a7df7f588171baf3e2313aff0028ff934478f59b0d  $tmp/source.zip" | sha256sum --check
           unzip -q "$tmp/source.zip" -d "$tmp"
           mkdir -p "$tmp/avd"
           # The rebuilt APK stays on this runner. The build script creates an ephemeral test key.
@@ -87,187 +87,14 @@ jobs:
           adb -s emulator-5556 shell settings put global window_animation_scale 0
           adb -s emulator-5556 shell settings put global transition_animation_scale 0
           adb -s emulator-5556 shell settings put global animator_duration_scale 0
-          cat > "$tmp/smoke.py" <<'PY_UI'
-          #!/usr/bin/env python3
-          """KPW Android UI acceptance. Requires an already-booting dedicated emulator."""
-          import argparse
-          import os
-          import re
-          import shutil
-          import subprocess
-          import sys
-          import time
-          import xml.etree.ElementTree as ET
-          import zipfile
-          from pathlib import Path
 
-          p = argparse.ArgumentParser()
-          p.add_argument('apk', type=Path)
-          p.add_argument('--serial', required=True)
-          p.add_argument('--adb', default=os.environ.get('ADB', 'adb'))
-          args = p.parse_args()
-          assert re.fullmatch(r'emulator-[0-9]+', args.serial), 'Only a designated emulator is allowed'
-          assert args.apk.is_file() and zipfile.is_zipfile(args.apk), 'Missing or invalid APK'
-          PKG = 'io.github.kpwcli.android'
-          XML = '/sdcard/kpw-kvm-ui.xml'
-          ID = re.compile(r'#(\d+)')
-          HP = re.compile(r'([AB])：\s*HP\s*(-?\d+)')
-          ATTACK = re.compile(r'^(?:双向攻击|攻击|防守)[一二三]级')
-          adb = shutil.which(args.adb) or args.adb
-
-          def run(*a, limit=30, check=True):
-              # No command output is logged by default: snapshots can contain either player's hand.
-              r = subprocess.run([adb, '-s', args.serial, *a], capture_output=True,
-                                 encoding='utf-8', errors='replace', timeout=limit)
-              if r.returncode and check:
-                  raise RuntimeError(f'ADB command failed: {a[0]} (status {r.returncode})')
-              return r.stdout.strip()
-
-          def snapshot():
-              run('shell','rm','-f',XML,check=False)  # discard an older dump before trying again
-              run('shell','uiautomator','dump',XML,limit=15)
-              xml = run('shell','cat',XML)
-              return ET.fromstring(xml)
-
-          def ui_text(tree):
-              return '\n'.join(n.get('text','') for n in tree.iter('node') if n.get('package')==PKG)
-
-          def wait(test, seconds=38):
-              deadline=time.monotonic()+seconds
-              while time.monotonic()<deadline:
-                  try:
-                      t=snapshot()
-                      view=ui_text(t)
-                      if 'KPW CLI could not start the installed native program' in view or '卡牌王启动失败' in view:
-                          raise SystemExit('APK Activity opened but did not start its native terminal')
-                      if test(view):return t
-                  except (RuntimeError, ET.ParseError, subprocess.TimeoutExpired):
-                      pass
-                  time.sleep(.25)
-              raise AssertionError('Expected app screen not visible before deadline')
-
-          def has(needle):
-              return wait(lambda view: needle in view)
-
-          def hit(node):
-              rect=list(map(int,re.findall(r'\d+',node.get('bounds',''))))
-              assert len(rect)==4 and rect[0]<rect[2] and rect[1]<rect[3], 'View outside display'
-              run('shell','input','tap',str((rect[0]+rect[2])//2),str((rect[1]+rect[3])//2))
-
-          def button(name, tree=None):
-              if tree is None:tree = snapshot()
-              n=next((x for x in tree.iter('node') if x.get('package')==PKG and x.get('text')==name and x.get('clickable')=='true'),None)
-              assert n is not None, f'Missing app button {name}'
-              hit(n)
-
-          def keyboard():
-              # mInputShown varies with API level; visible input-method accessibility nodes are
-              # a second positive signal, never infer visibility merely from focus or ADB typing.
-              info=run('shell','dumpsys','input_method',check=False)
-              if re.search(r'\b(?:mInputShown|mIsInputViewShown)=true\b|\bmImeWindowVis=(?:0x)?[37]\b',info):
-                  return True
-              try:
-                  for n in snapshot().iter('node'):
-                      pkg=n.get('package','')
-                      if any(x in pkg.lower() for x in ('inputmethod','latinime','swiftkey')):
-                          box=n.get('bounds','')
-                          if box not in ('','[0,0][0,0]'):return True
-              except (RuntimeError, ET.ParseError, subprocess.TimeoutExpired):
-                  pass
-              return False
-
-          ime_confirmed=False
-          def send_line(value, detect=False):
-              global ime_confirmed
-              assert re.fullmatch(r'[A-Za-z0-9 ]+',value), 'Only simple fixture input is supported'
-              edit=next(n for n in snapshot().iter('node') if n.get('package')==PKG and n.get('class')=='android.widget.EditText')
-              hit(edit)
-              if detect:
-                  for _ in range(5):
-                      if keyboard():
-                          ime_confirmed=True
-                          break
-                      time.sleep(.45)
-              run('shell','input','text',value.replace(' ','%s'))
-              button('发送')
-              if keyboard():run('shell','input','keyevent','KEYCODE_BACK')
-
-          def pass_to(seat, private_ids=()):
-              tree=has('交给玩家 '+seat)
-              view=ui_text(tree)
-              assert '你的手牌' not in view and '你的保护位' not in view and not ID.search(view), 'Handoff exposed a private card'
-              button('回车',tree)
-              result=wait(lambda v: seat+'> ' in v or ('你的手牌' in v and seat+'>' in v))
-              assert not (set(ID.findall(ui_text(result))) & set(private_ids)), 'Opponent private card number displayed'
-              return result
-
-          def options(tree):
-              return re.findall(r'^ +(?:> )?(?:\[√\] )?(\d+) ([^\r\n；]+)',ui_text(tree),re.M)
-
-          require=run('get-state')
-          assert require=='device', 'Specified emulator is not online'
-          assert run('shell','getprop','sys.boot_completed')=='1', 'Specified emulator has not completed boot'
-          prev_ime=run('shell','settings','get','secure','show_ime_with_hard_keyboard',check=False)
-          prev_size=run('shell','wm','size',check=False)
-          old_override=re.search(r'Override size:\s*(\d+x\d+)',prev_size)
-          run('shell','input','keyevent','KEYCODE_WAKEUP',check=False)
-          run('shell','wm','dismiss-keyguard',check=False)
-          run('shell','input','keyevent','82',check=False)
-          run('shell','settings','put','secure','show_ime_with_hard_keyboard','1',check=False)
-          run('shell','wm','size','400x800')
-          try:
-              assert '400x800' in run('shell','wm','size'), 'Narrow display size not applied'
-              install=run('install','-r',str(args.apk.resolve()),limit=100)
-              assert 'Success' in install, 'APK installation did not succeed'
-              print('ADB installed the rebuilt APK.',flush=True)
-              for attempt in range(2):
-                  run('shell','am','force-stop',PKG)
-                  run('shell','am','start','-W','-n',PKG+'/.MainActivity',limit=70)
-                  menu=ui_text(has('选择：'))
-                  assert '同机' in menu and '局域网' in menu, 'Chinese CLI menu not rendered'
-                  send_line('1',detect=True)
-                  pass_to('A'); send_line('heroes warrior wizard')
-                  pass_to('B'); send_line('heroes priest scientist')
-                  pass_to('A'); send_line('start')
-                  button('Ctrl+G',has('摸牌'))
-                  pass_to('B'); button('Ctrl+G',has('摸牌'))
-                  pass_to('A')
-                  board=has('轮到 A 出牌')
-                  before=dict(HP.findall(ui_text(board)))
-                  assert set(before)=={'A','B'}, 'Both HP values must be visible'
-                  private=set(ID.findall(ui_text(board)))
-                  button('↑',board)
-                  opt_view=has('[手牌]')
-                  rows=options(opt_view)
-                  first=next((i for i,(_,name) in enumerate(rows) if ATTACK.match(name)),None)
-                  if first is not None:break
-                  print('No playable attack/defense in first draw; restarting once',flush=True)
-              else:
-                  raise AssertionError('Neither starting hand supplied an attack or defense fixture')
-              for _ in range(first):button('↓',opt_view)
-              button('空格',opt_view)
-              selected=wait(lambda v: '[√] '+rows[first][0]+' ' in v)
-              button('回车',selected)
-              preview=has('回车确认同一动作')
-              assert '预计 HP' in ui_text(preview), 'No HP preview visible'
-              button('Esc',preview)
-              back=wait(lambda v: '[√] '+rows[first][0]+' ' in v and '回车确认同一动作' not in v)
-              assert dict(HP.findall(ui_text(back)))==before and '轮到 A 出牌' in ui_text(back), 'Esc changed HP, turn or selection'
-              button('回车',back)
-              preview=has('回车确认同一动作')
-              button('回车',preview)
-              passed = pass_to('B',private)
-              assert '轮到 B 出牌' in ui_text(passed), 'The confirmed action did not advance to B'
-              print('KVM Android UI: install, 400×800 Chinese menu, IME input, local handoffs, both Ctrl+G, arrow selection, preview/Esc/selection+HP restore, confirm and private-card isolation passed.',flush=True)
-              print('Soft keyboard: visibility confirmed.' if ime_confirmed else 'Soft keyboard: input verified; visibility inconclusive on this system image.',flush=True)
-          finally:
-              run('shell','rm','-f',XML,check=False)
-              if old_override:run('shell','wm','size',old_override[1],check=False)
-              else:run('shell','wm','size','reset',check=False)
-              if prev_ime in ('null',''):run('shell','settings','delete','secure','show_ime_with_hard_keyboard',check=False)
-              else:run('shell','settings','put','secure','show_ime_with_hard_keyboard',prev_ime,check=False)
-          PY_UI
-          if ! timeout 240 python3 -u "$tmp/smoke.py" "$tmp/rebuilt.apk" --serial emulator-5556; then
+          source_dir="$tmp/KPW-CLI-v1.2-Android-source"
+          bash "$source_dir/android/tests/build-helper.sh"
+          adb -s emulator-5556 shell cmd connectivity airplane-mode enable
+          test "$(adb -s emulator-5556 shell settings get global airplane_mode_on | tr -d '\r')" = 1
+          echo "Emulator is offline. Testing the embedded keyboard without network."
+          if ! timeout 300 python3 -u "$source_dir/android/tests/ui.py" "$tmp/rebuilt.apk" \
+              --serial emulator-5556 --helper "$source_dir/android/tests/kpw-pinch.jar"; then
             adb -s emulator-5556 logcat -d -t 100 AndroidRuntime:E '*:S' | tail -n 40 || true
             exit 1
           fi
