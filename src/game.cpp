@@ -235,8 +235,14 @@ Result Game::act(int i,std::string_view line){
         if(preview) {
             std::ostringstream result;
             result<<"预览（尚未出牌）";
-            if(next.phase==Phase::Guess||next.phase==Phase::ChooseGuess) {
-                result<<"：待结算，须先让对手猜牌，尚不能确定 HP（伤害、抵御与回复）。";
+            const bool guessing=next.phase==Phase::Guess||next.phase==Phase::ChooseGuess;
+            for(int seat:{i,1-i}){
+                result<<"\n"<<(seat==i?"你":"对手")<<"：当前 HP "<<p[seat].hp<<"，预计 HP ";
+                if(guessing)result<<"待猜牌后结算";
+                else result<<next.p[seat].hp;
+            }
+            if(guessing) {
+                result<<"\n待结算，须先让对手猜牌，尚不能确定 HP（伤害、抵御与回复）。";
             } else {
                 for(int seat:{i,1-i}) {
                     result<<"\n"<<(seat==i?"你":"对手")<<"：";
@@ -547,7 +553,7 @@ std::string Game::view(int i) const {
         }else o<<"等待对方猜等级。\n";
         break;
     case Phase::Cleanup:
-        o<<"轮末整理，下轮先手 "<<p[nextFirst].name<<"。保护位下轮容量 "<<nextProtectLimit(i)<<"。\n";
+        o<<"轮末整理。如果还有下一轮，由 "<<p[nextFirst].name<<" 先手，保护位容量为 "<<nextProtectLimit(i)<<"。\n";
         if(wantsSacrifice[i])o<<"已登记献祭，将在双方整理完成后处理。\n";
         if(magicCleanup)o<<"魔丸结束后的容量检查：只允许取回超额的保护牌，再输入 done。\n";else o<<"move 或 exchange 调整；符合条件时可 sacrifice 英雄号；done 确认。\n";break;
     case Phase::DuelVote:o<<"请用 vote draw 或 vote extra 投票。\n";break;

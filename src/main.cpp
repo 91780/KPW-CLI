@@ -14,6 +14,7 @@ constexpr Socket bad_socket=INVALID_SOCKET;
 static void close_sock(Socket fd){ closesocket(fd); }
 #else
 #include <sys/socket.h>
+#include <sys/ioctl.h>
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <unistd.h>
@@ -147,6 +148,17 @@ struct LiveInput {
         if(active) tcsetattr(STDIN_FILENO,TCSANOW,&previous);
 #endif
     }
+    static std::pair<int,int> screenSize(){
+#ifdef _WIN32
+        CONSOLE_SCREEN_BUFFER_INFO info{};
+        if(GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE),&info))
+            return {info.srWindow.Right-info.srWindow.Left+1,info.srWindow.Bottom-info.srWindow.Top+1};
+#else
+        winsize info{};
+        if(ioctl(STDOUT_FILENO,TIOCGWINSZ,&info)==0&&info.ws_col&&info.ws_row)return {info.ws_col,info.ws_row};
+#endif
+        return {96,28};
+    }
     template<class Fetch> bool line(const char* label,std::string& command,std::string& shown,Fetch&& fetch) {
         command.clear();
         picker.sync(shown);
@@ -154,7 +166,15 @@ struct LiveInput {
             std::cout<<shown<<"\n"<<label<<std::flush;
             return read_line(command);
         }
-        auto display=[&]{ std::cout<<"\033[2J\033[H"<<shown<<picker.overlay()<<"\n"<<label<<command<<std::flush; };
+        auto display=[&](int scroll=0){
+            std::cout<<"\033[2J\033[H";
+            if(!picker.pending.empty()){
+                const auto [columns,height]=screenSize();
+                std::cout<<picker.previewScreen(columns,height,scroll);
+            }else if(picker.target!=CardPicker::Target::None)std::cout<<picker.overlay();
+            else std::cout<<shown<<picker.overlay()<<"\n";
+            std::cout<<label<<command<<std::flush;
+        };
         auto redraw=[&]{ std::cout<<"\r\033[K"<<label<<command<<std::flush; };
         display();
         auto due=std::chrono::steady_clock::now()+std::chrono::seconds(1);
@@ -201,11 +221,19 @@ struct LiveInput {
                 if(ch>=32&&ch<=255&&ch!=127)encoded+=static_cast<char>(ch);
             }
 #endif
-            if(ch==CardPicker::escape){picker.cancel();command.clear();shown=picker.basis;display();continue;}
+            if(ch==CardPicker::escape){picker.escapePicker();command.clear();shown=picker.basis;display();continue;}
+            if((ch==CardPicker::up||ch==CardPicker::down)&&!picker.pending.empty()&&command.empty()){
+                display(ch==CardPicker::up?-1:1);continue;
+            }
             if(ch>=CardPicker::up&&ch<=CardPicker::right&&command.empty()&&picker.pending.empty()){
                 picker.arrow(ch);display();continue;
             }
             if(ch==' '&&picker.opened&&command.empty()){picker.pick();display();continue;}
+            if(ch==7&&picker.stage==CardPicker::Stage::Draw&&command.empty()){
+                command=picker.finishDraw();
+                if(command.empty()){display();continue;}
+                std::cout<<"\n"<<std::flush;return true;
+            }
             if((ch=='u'||ch=='U')&&picker.opened&&command.empty()){
                 command=picker.standalone();
                 if(command.empty()){display();continue;}
