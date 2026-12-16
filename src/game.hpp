@@ -57,6 +57,7 @@ public:
     explicit Game(std::uint32_t seed=1);
     Result act(int player, std::string_view line); // copy-then-commit; errors change nothing
     std::string view(int player) const;
+    std::string battleLog(const std::string& command) const;
     int focused() const; // 0/1 whose input is expected, -1 if done
     bool finished() const { return phase==Phase::Done; }
     Phase phase=Phase::Lobby;
@@ -75,7 +76,7 @@ public:
     std::mt19937 rng;
     std::vector<Card> cards; // cards[0] sentinel, ID equals offset
     std::vector<int> deck, discard; // top deck is .back()
-    std::vector<std::string> events; // public safe messages only
+    std::vector<std::string> events; // full public-only log of the current match
     PendingFinal pending;
     // Filled only on an action-preview copy; never part of a live match.
     bool previewing=false;

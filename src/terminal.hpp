@@ -8,7 +8,7 @@
 
 struct CardPicker {
     enum Key { up=256, down, left, right, escape };
-    enum class Stage { Lobby, Draw, Play, Other };
+    enum class Stage { Lobby, Draw, Play, Cleanup, Other };
     enum class Target { None, OpponentHero, CopyCard, StealCost, StealCard };
     using Entry=std::pair<std::string,std::string>;
     std::vector<Entry> rows[3];
@@ -17,7 +17,7 @@ struct CardPicker {
     int tab=0;
     bool opened=false, lobby=false;
     Stage stage=Stage::Other;
-    bool drawDone=false, myTurn=false, opponentHasHiddenHand=false;
+    bool drawDone=false, cleanupDone=false, myTurn=false, opponentHasHiddenHand=false;
     Target target=Target::None;
     std::vector<Entry> targetRows, opponentOriginalHeroes, opponentVisibleHand;
     std::size_t targetCursor=0;
@@ -32,7 +32,7 @@ struct CardPicker {
         return i==std::string::npos?view:view.substr(i);
     }
     void reset() {
-        lobby=false;stage=Stage::Other;drawDone=false;myTurn=false;opponentHasHiddenHand=false;
+        lobby=false;stage=Stage::Other;drawDone=false;cleanupDone=false;myTurn=false;opponentHasHiddenHand=false;
         opponentOriginalHeroes.clear();opponentVisibleHand.clear();
         for(auto& row:rows)row.clear();
         cancel();cursor=0;tab=0;basis.clear();
@@ -91,6 +91,10 @@ struct CardPicker {
                 drawDone=l.find("你已确认。")!=std::string::npos;
             } else if(l.rfind("轮到 ",0)==0&&l.find(" 出牌。")!=std::string::npos){
                 stage=Stage::Play;
+            } else if(l.rfind("轮末整理。",0)==0){
+                stage=Stage::Cleanup;
+            } else if(l=="你已完成整理，正在等待对手。"){
+                cleanupDone=true;
             }
         }
         lobby=stage==Stage::Lobby;
@@ -214,9 +218,13 @@ struct CardPicker {
         result+=value;
         clearTarget();return result;
     }
-    std::string finishDraw() {
-        if(stage!=Stage::Draw)return {};
-        if(drawDone){notice="你已完成摸牌，正在等对手。";return {};}
+    bool admitsDoneKey() const {
+        return stage==Stage::Draw||stage==Stage::Cleanup;
+    }
+    std::string finishPhase() {
+        if(!admitsDoneKey())return {};
+        if(stage==Stage::Draw&&drawDone){notice="你已完成摸牌，正在等对手。";return {};}
+        if(stage==Stage::Cleanup&&cleanupDone){notice="你已完成整理，正在等待对手。";return {};}
         return "done";
     }
     std::string command() {
@@ -231,6 +239,10 @@ struct CardPicker {
             notice=drawDone?"你已完成摸牌，正在等对手。":"回车不会打出选中的牌。按 Ctrl+G 或输入 done 完成摸牌。";
             return {};
         }
+        if(stage==Stage::Cleanup){
+            notice=cleanupDone?"你已完成整理，正在等待对手。":"回车不会打出选中的牌。按 Ctrl+G 或输入 done 完成整理。";
+            return {};
+        }
         if(stage!=Stage::Play||!myTurn){notice="现在不能预览出牌，请按牌桌上的提示操作。";return {};}
         if(!assigning.empty()){notice="请先用空格指定技能牌的英雄。";return {};}
         if(selected.empty()){pick();if(selected.empty())return {};}
@@ -238,7 +250,7 @@ struct CardPicker {
         for(const auto& [id,hero]:selected)result+=" "+id+(hero.empty()?"":":"+hero);
         opened=false;return result;
     }
-    std::string overlay() const {
+    std::string overlay(std::size_t cardLimit=static_cast<std::size_t>(-1)) const {
         if(!pending.empty())return "\n回车确认同一动作；Esc 取消。\n";
         if(target!=Target::None){
             std::ostringstream out;
@@ -252,7 +264,12 @@ struct CardPicker {
             return out.str();
         }
         const bool canDraw=stage==Stage::Draw&&!drawDone;
-        if(!opened)return canDraw?"\n方向键查看自己的牌。按 Ctrl+G 或输入 done 完成摸牌。\n":"\n方向键查看牌和英雄；也可以直接输入文字指令。\n";
+        const bool canClean=stage==Stage::Cleanup&&!cleanupDone;
+        if(!opened){
+            if(canDraw)return "\n方向键查看自己的牌。按 Ctrl+G 或输入 done 完成摸牌。\n";
+            if(canClean)return "\n方向键查看自己的牌。\n";
+            return "\n方向键查看牌和英雄；也可以直接输入文字指令。\n";
+        }
         static const char* labels[]={"手牌","保护牌","英雄"};
         std::ostringstream out;
         out<<"\n方向键选牌：↑↓移动，←→切栏，空格选择，Esc 返回";
@@ -264,7 +281,10 @@ struct CardPicker {
         else if(stage==Stage::Play&&myTurn)out<<"按 U 单独使用选中的牌。有些英雄技能仍需用文字指令指定目标。\n";
         for(int i=0;i<3;i++)out<<(i==tab?" [":"  ")<<labels[i]<<(i==tab?"]":" ");
         out<<"\n";
-        for(std::size_t i=0;i<rows[tab].size();++i) {
+        const auto size=rows[tab].size();
+        const auto count=std::min(cardLimit,size);
+        const auto first=count>0&&size>count?std::min(size-count,cursor>count/2?cursor-count/2:std::size_t{0}):0;
+        for(std::size_t i=first;i<first+count;++i) {
             const auto& row=rows[tab][i];
             const auto& id=row.first;
             const auto& name=row.second;
@@ -274,6 +294,7 @@ struct CardPicker {
             if(tab!=2&&picked!=selected.end()&&!picked->second.empty())out<<skillLabel(id,picked->second);
             out<<"\n";
         }
+        if(size>count)out<<"↑↓ 查看其余牌：" <<(first+1)<<"–"<<(first+count)<<" / "<<size<<"\n";
         if(rows[tab].empty())out<<"  无可选项。\n";
         if(!assigning.empty())out<<"为技能牌 #"<<assigning<<" 选择英雄，再按空格。\n";
         if(!notice.empty())out<<notice<<"\n";
@@ -297,6 +318,67 @@ struct CardPicker {
             result.back().append(line,pos,n);cells+=step;pos+=n;
         }
         return result;
+    }
+    static std::string logExcerpt(const std::string& shown){
+        const auto start=shown.find("公开战报（");
+        const auto end=shown.find("卡牌王 1.2 CLI");
+        if(start==std::string::npos||end==std::string::npos||start>=end)return {};
+        return shown.substr(start,end-start);
+    }
+    bool canCompact() const {
+        return stage==Stage::Play||stage==Stage::Draw||stage==Stage::Cleanup;
+    }
+    std::string compactTable(const std::string& shown,int columns,int height) const {
+        const auto width=static_cast<std::size_t>(std::max(14,columns-1));
+        const auto room=static_cast<std::size_t>(std::max(8,height-1)); // reserve a row for input
+        std::vector<std::string> core, zones, recent, overlayLines;
+        auto append=[&](std::vector<std::string>& rows,const std::string& line){
+            for(auto& piece:wrapped(line,width))rows.push_back(std::move(piece));
+        };
+        auto prefix=[](const std::string& line,const char* key){return line.rfind(key,0)==0;};
+        std::istringstream table(shown);
+        bool inHistory=false, magicCapacityCheck=false;
+        for(std::string line;std::getline(table,line);){
+            if(line=="最近结算："){inHistory=true;continue;}
+            if(inHistory){if(!line.empty())recent.push_back(line);continue;}
+            if(prefix(line,"魔丸结束后的容量检查"))magicCapacityCheck=true;
+            if(prefix(line,"卡牌王 1.2 CLI")||prefix(line,"  A：HP ")||prefix(line,"  B：HP ")||
+               prefix(line,"未执行：")||prefix(line,"摸牌：")||prefix(line,"轮到 ")||
+               prefix(line,"本回合已实际出牌：")||prefix(line,"还未实际出牌")||
+               prefix(line,"8848 待结算")||prefix(line,"轮末整理。")||
+               prefix(line,"按 Ctrl+G 或输入 done 完成整理。")||prefix(line,"你已完成整理")||
+               prefix(line,"魔丸结束后的容量检查")||prefix(line,"已登记献祭")){
+                append(core,line);
+            }else if(prefix(line,"对手手牌")||prefix(line,"对手保护位")||
+                    (!opened&&(prefix(line,"你的手牌")||prefix(line,"你的保护位")))){
+                append(zones,line);
+            }
+        }
+        if(stage==Stage::Draw)append(core,"保护位可用 drawmove 或 drawexchange 调整。");
+        if(stage==Stage::Cleanup&&!cleanupDone&&!magicCapacityCheck)append(core,"可用 move 或 exchange 调整保护位。");
+        const auto rowLimit=std::min<std::size_t>(8,core.size()+7<room?room-core.size()-7:1);
+        std::istringstream controls(overlay(rowLimit));
+        for(std::string line;std::getline(controls,line);)if(!line.empty())append(overlayLines,line);
+        std::ostringstream out;
+        std::size_t used=0;
+        auto print=[&](const std::string& line){if(used<room){out<<line<<"\n";++used;}};
+        for(const auto& line:core)print(line);
+        for(const auto& line:zones)
+            if(used+overlayLines.size()+5<room||(!opened&&used+overlayLines.size()+1<room))print(line);
+        for(const auto& line:overlayLines)print(line);
+        const auto title=wrapped("最近结算（完整战报：log）：",width);
+        std::vector<std::vector<std::string>> tail;
+        if(used+title.size()<=room){
+            auto budget=room-used-title.size();
+            for(auto it=recent.rbegin();it!=recent.rend()&&tail.size()<4;++it){
+                auto entry=wrapped(*it,width);
+                if(entry.size()>budget)break;
+                budget-=entry.size();tail.push_back(std::move(entry));
+            }
+            for(const auto& line:title)print(line);
+            for(auto it=tail.rbegin();it!=tail.rend();++it)for(const auto& line:*it)print(line);
+        }
+        return out.str();
     }
     std::string previewScreen(int columns,int height,int scroll=0){
         const std::size_t width=static_cast<std::size_t>(std::max(14,columns-1));

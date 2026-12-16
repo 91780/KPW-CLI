@@ -31,6 +31,7 @@ static void close_sock(Socket fd){ close(fd); }
 #include <iostream>
 #include <mutex>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -168,10 +169,13 @@ struct LiveInput {
         }
         auto display=[&](int scroll=0){
             std::cout<<"\033[2J\033[H";
+            const auto [columns,height]=screenSize();
+            const auto battleLog=CardPicker::logExcerpt(shown);
             if(!picker.pending.empty()){
-                const auto [columns,height]=screenSize();
                 std::cout<<picker.previewScreen(columns,height,scroll);
             }else if(picker.target!=CardPicker::Target::None)std::cout<<picker.overlay();
+            else if(!battleLog.empty())std::cout<<battleLog;
+            else if(height<=26&&picker.canCompact())std::cout<<picker.compactTable(shown,columns,height);
             else std::cout<<shown<<picker.overlay()<<"\n";
             std::cout<<label<<command<<std::flush;
         };
@@ -221,16 +225,17 @@ struct LiveInput {
                 if(ch>=32&&ch<=255&&ch!=127)encoded+=static_cast<char>(ch);
             }
 #endif
+            const bool logging=!CardPicker::logExcerpt(shown).empty();
             if(ch==CardPicker::escape){picker.escapePicker();command.clear();shown=picker.basis;display();continue;}
             if((ch==CardPicker::up||ch==CardPicker::down)&&!picker.pending.empty()&&command.empty()){
                 display(ch==CardPicker::up?-1:1);continue;
             }
-            if(ch>=CardPicker::up&&ch<=CardPicker::right&&command.empty()&&picker.pending.empty()){
+            if(!logging&&ch>=CardPicker::up&&ch<=CardPicker::right&&command.empty()&&picker.pending.empty()){
                 picker.arrow(ch);display();continue;
             }
             if(ch==' '&&picker.opened&&command.empty()){picker.pick();display();continue;}
-            if(ch==7&&picker.stage==CardPicker::Stage::Draw&&command.empty()){
-                command=picker.finishDraw();
+            if(ch==7&&picker.admitsDoneKey()&&command.empty()&&!logging){
+                command=picker.finishPhase();
                 if(command.empty()){display();continue;}
                 std::cout<<"\n"<<std::flush;return true;
             }
@@ -240,7 +245,7 @@ struct LiveInput {
                 std::cout<<"\n"<<std::flush;return true;
             }
             if(ch==13||ch==10){
-                if(picker.opened&&command.empty()){
+                if(!logging&&picker.opened&&command.empty()){
                     command=picker.command();
                     if(command.empty()){display();continue;}
                 }
@@ -259,7 +264,7 @@ struct LiveInput {
                 auto next=fetch();
                 if(!next.first)return false;
                 const bool changed=picker.sync(next.second);
-                if((changed||picker.pending.empty())&&shown!=next.second){shown=std::move(next.second);display();}
+                if(CardPicker::logExcerpt(shown).empty()&&(changed||picker.pending.empty())&&shown!=next.second){shown=std::move(next.second);display();}
                 due=std::chrono::steady_clock::now()+std::chrono::seconds(1);
             }
         }
@@ -269,6 +274,12 @@ struct LiveInput {
 template<class G> std::string answer(G& game,int p,const std::string& s) {
     if(s.empty()||s=="view")return game.view(p);
     if(!valid_input(s))return "指令过长或含不可用字符。\n"+game.view(p);
+    std::istringstream command(s);
+    std::string verb;
+    if(command>>verb&&verb=="log"){
+        try{return game.battleLog(s)+"\n"+game.view(p);}
+        catch(const std::runtime_error& error){return "未执行："+std::string(error.what())+"\n"+game.view(p);}
+    }
     try {
         const auto r=game.act(p,s);
         return (r.ok?std::string{}:"未执行：")+r.message+"\n"+game.view(p);
