@@ -31,6 +31,60 @@ static void ready(Game& g,int n=3) {for(int i=0;i<n;++i){hand(g,0,Kind::Attack1)
 int main() {
     using Test=std::pair<const char*,std::function<void()>>;
     std::vector<Test> tests{
+    {"Preview separates dual attack, preserves live state and active marker",[]{
+        auto g=board(Phase::Play); ready(g,1);
+        int dual=hand(g,0,Kind::Dual2);
+        // Keep the action from ending the round solely by spending the dual card.
+        hand(g,0,Kind::Attack1); hand(g,1,Kind::Attack3);
+        const auto before=g;
+        const auto result=g.act(0,"preview "+id(dual));
+        check(result.ok,"legal dual preview");
+        const auto yours=result.message.find("你"), theirs=result.message.find("对手");
+        check(yours!=std::string::npos&&theirs!=std::string::npos,"separate viewers in preview");
+        const auto first=std::min(yours,theirs), second=std::max(yours,theirs);
+        const auto a=result.message.substr(first,second-first), b=result.message.substr(second);
+        const auto& self=yours<theirs?a:b; const auto& rival=yours<theirs?b:a;
+        check(self.find("伤害")!=std::string::npos&&self.find("5")!=std::string::npos,"dual self damage is five");
+        check(rival.find("伤害")!=std::string::npos&&rival.find("15")!=std::string::npos,"dual rival damage is fifteen");
+        check(g.phase==before.phase&&g.actor==before.actor&&g.turn==before.turn&&g.round==before.round&&
+              g.rng==before.rng&&g.events==before.events&&g.deck==before.deck&&g.discard==before.discard&&
+              g.lastFinalTurn==before.lastFinalTurn&&g.view(0)==before.view(0)&&g.view(1)==before.view(1),
+              "preview does not mutate live game or advance the turn");
+        auto hasMarker=[](const std::string& view,const std::string& name){
+            const auto marker=view.find("← 当前出牌"); if(marker==std::string::npos)return false;
+            const auto begin=view.rfind('\n',marker);
+            return view.substr(begin==std::string::npos?0:begin+1, marker-(begin==std::string::npos?0:begin+1)).find(name+"：")!=std::string::npos;
+        };
+        check(hasMarker(g.view(0),g.p[0].name)&&hasMarker(g.view(1),g.p[0].name),"both viewers mark current A");
+        ok(g,0,"final "+id(dual));
+        check(g.actor==1&&hasMarker(g.view(0),g.p[1].name)&&hasMarker(g.view(1),g.p[1].name),"marker moves to B only after actual play");
+    }},
+    {"Preview labels resistance and recovery separately",[]{
+        auto g=board(Phase::Play); ready(g,1);
+        int defense=hand(g,0,Kind::Defense2); hand(g,0,Kind::Attack1);
+        g.p[0].hp=35; g.p[0].incomingAttack=25;
+        const auto result=g.act(0,"preview "+id(defense));
+        check(result.ok&&result.message.find("抵御")!=std::string::npos&&result.message.find("回复")!=std::string::npos,
+              "defense presents resistance separately from recovery");
+        check(g.p[0].hp==35&&g.p[0].incomingAttack==25&&g.owns(0,defense),"defense preview leaves HP, ledger and card unchanged");
+        const auto events=g.events; const auto views=g.view(0);
+        check(!g.act(0,"preview "+id(defense)+" "+id(defense)).ok&&g.events==events&&g.view(0)==views,
+              "illegal preview also leaves state unchanged");
+    }},
+    {"Preview waits for scientist guess and reveals no hidden data",[]{
+        auto g=board(Phase::Play); ready(g,1);
+        int attack=hand(g,0,Kind::Attack3);
+        const int secret=hand(g,1,Kind::Dual3);
+        g.p[1].guessReady=true;
+        const auto mine=g.view(0), theirs=g.view(1); const auto events=g.events;
+        const auto result=g.act(0,"preview "+id(attack));
+        check(result.ok&&result.message.find("待结算")!=std::string::npos&&result.message.find("猜")!=std::string::npos,
+              "the unresolved guess is identified as conditional");
+        check(result.message.find(info(g.cards[secret].kind).name)==std::string::npos&&
+              result.message.find("25") == std::string::npos,"no enemy hidden card or committed damage while guess is unresolved");
+        check(g.p[1].guessReady&&g.pending.player==-1&&g.view(0)==mine&&g.view(1)==theirs&&g.events==events,
+              "preview does not open or consume the real guess");
+    }},
     {"75 cards; initial mine fills a draw slot",[]{
         Game g;check(g.deck.size()==75,"deck count");
         int mine=fromDeck(g,Kind::Mine); g.deck.push_back(mine);
@@ -232,20 +286,124 @@ int main() {
         ok(g,1,"skill "+id(s1)+" 1");check(g.p[1].hp==90,"healing before replay");
         ok(g,1,"skill "+id(s2)+" 2");check(g.p[0].hp==65&&g.p[1].hp==105,"replay discarded unrelated healing");
     }},
-    {"An old delayed attack and new defense are both selectable for one guess",[]{
+    {"v1.2: a resolved old attack is not a guess candidate",[]{
         auto g=board();ready(g,2);
-        int a=hand(g,0,Kind::Attack3),d=hand(g,0,Kind::Delay),f=hand(g,0,Kind::Defense1),s=hand(g,1,Kind::Skill1);
-        g.p[0].hp=80;ok(g,0,"final "+id(a)+" "+id(d));
-        ok(g,1,"skill "+id(s)+" 2");ok(g,1,"final "+id(g.p[1].hand.front()));
+        const int a=hand(g,0,Kind::Attack3),d=hand(g,0,Kind::Delay),f=hand(g,0,Kind::Defense1);
+        const int s=hand(g,1,Kind::Skill1),p=hand(g,0,Kind::Pearl),h=hand(g,1,Kind::Half);
+        g.p[0].hp=80;g.p[1].hp=100;
+        ok(g,0,"final "+id(a)+" "+id(d));
+        ok(g,1,"skill "+id(s)+" 2");ok(g,1,"end");
+        ok(g,0,"use "+id(p));ok(g,0,"end");
+        check(g.p[1].hp==100&&g.p[1].guessReady&&g.p[0].delayed.size()==1,"first-batch-only turn resolved a waiting effect");
+        ok(g,1,"use "+id(h));ok(g,1,"end");
         ok(g,0,"final "+id(f));
-        check(g.phase==Phase::ChooseGuess&&g.pending.guessChoices.size()==2&&g.pending.guessChoices[0]==Kind::Attack3&&g.pending.guessChoices[1]==Kind::Defense1,"old/new allowed candidates");
-        ok(g,0,"choose 1");ok(g,1,"guess 3");
-        check(g.p[1].hp==95&&!g.p[1].guessReady,"old attack settles after one guess");
+        check(g.phase==Phase::Guess&&g.pending.guessChoices==std::vector<Kind>{Kind::Defense1},
+            "only new defense should be a guess candidate");
+        check(g.view(1).find("待猜牌类别：防守")!=std::string::npos,"missing sole guess prompt");
+        bad(g,0,"choose 1"); ok(g,1,"guess 1");
+        check(g.p[0].hp==45&&g.p[1].hp==75&&!g.p[1].guessReady,
+            "guess first, old attack and new defense thereafter");
+    }},
+    {"v1.2: only a real first-batch play permits ending the turn",[]{
+        auto g=board(); ready(g,2);
+        const int base=g.p[0].hand.front(), half=hand(g,0,Kind::Half), copy=hand(g,0,Kind::Copy);
+        const int egg=hand(g,0,Kind::Eggplant), bomb=hand(g,0,Kind::Bomb8848);
+        g.p[0].hp=50;
+        bad(g,0,"end"); check(g.act(0,"preview "+id(base)).ok,"valid preview failed");
+        bad(g,0,"end"); ok(g,0,"discard "+id(half)); bad(g,0,"end");
+        ok(g,0,"move "+id(base)); bad(g,0,"end");
+        ok(g,0,"use "+id(copy)+" "+id(base)); bad(g,0,"end");
+        ok(g,0,"use "+id(egg)+" 1"); bad(g,0,"end");
+        ok(g,0,"sacrifice 1"); bad(g,0,"end");
+        check(!g.p[0].playedThisTurn&&!g.p[0].effectUsed,"non-play marked as a card play or spent effect allowance");
+        ok(g,0,"use "+id(bomb)); check(g.p[0].playedThisTurn&&g.p[0].pending8848==0,"legal zero-damage play not counted");
+        bad(g,1,"end"); ok(g,0,"end");
+        check(g.actor==1&&g.turn==6&&g.phase==Phase::Play&&g.owns(0,base)&&g.lastFinal[0].player==-1,"ending without a second batch changed ownership or invented a final");
+        bad(g,1,"end");
+    }},
+    {"v1.2: the server skips a true no-card turn without a second-batch trigger",[]{
+        auto g=board(); hand(g,0,Kind::DrawMore);hand(g,1,Kind::Attack2);
+        g.p[0].sacrificed=true; g.p[0].delayed={{Kind::Attack3}}; g.p[1].guessReady=true;
+        g.p[1].wizardReady=true;g.p[1].wizardDamage=15;g.p[1].hp=100;
+        check(!g.hasLegal(0)&&g.hasLegal(1),"invalid skip fixture");
+        g.beginTurn(0);
+        check(g.actor==1&&g.phase==Phase::Play&&g.p[1].guessReady&&g.p[0].delayed.size()==1&&g.lastFinal[0].player==-1,"a no-card turn displaced a waiting effect or made a final");
+        check(g.p[1].hp==115&&!g.p[1].wizardReady,"the wizard's current watch did not finish on system end");
+    }},
+    {"v1.2: active 8848 settles once before regular turn end or empty-hand cleanup",[]{
+        for(bool last:{false,true}) {
+            auto g=board(); hand(g,1,Kind::Attack2);
+            const int bomb=hand(g,0,Kind::Bomb8848);
+            if(!last) hand(g,0,Kind::Attack1);
+            g.p[0].lastStolenTurn=4;g.p[1].hp=40;g.p[1].guessReady=true;
+            g.p[0].delayed={{Kind::Attack3}};
+            ok(g,0,"use "+id(bomb));
+            if(!last) {check(g.p[1].hp==40&&g.p[0].pending8848==15,"8848 settled before explicit end");ok(g,0,"end");}
+            check(g.p[1].hp==25&&!g.p[0].pending8848&&g.p[1].guessReady&&g.p[0].delayed.size()==1
+                &&g.lastFinal[0].player==-1,"end/cleanup lost or duplicated damage, or triggered a second batch");
+            check(last?g.phase==Phase::Cleanup:g.phase==Phase::Play&&g.actor==1,"wrong continuation");
+            bad(g,0,"end");check(g.p[1].hp==25,"invalid duplicate end caused damage");
+        }
+    }},
+    {"v1.2: both active 8848 cards register 15 each and settle after play",[]{
+        auto g=board();ready(g,1);
+        const int b1=hand(g,0,Kind::Bomb8848), b2=hand(g,0,Kind::Bomb8848);
+        g.p[0].lastStolenTurn=4;g.p[1].hp=40;
+        ok(g,0,"use "+id(b1));ok(g,0,"use "+id(b2));
+        check(g.p[1].hp==40&&g.p[0].pending8848==30,"both cards must add deferred damage");
+        ok(g,0,"end");check(g.p[1].hp==10&&!g.p[0].pending8848,"deferred damage lost/duplicated");
+    }},
+    {"v1.2: Wizard 1 closes on a first-batch-only turn and includes applicable mechanics",[]{
+        auto g=board();ready(g,2);
+        const int s=hand(g,0,Kind::Skill1), attack=hand(g,0,Kind::Attack2);
+        const int bomb=hand(g,0,Kind::Bomb8848), steal=hand(g,1,Kind::Steal), cost=hand(g,1,Kind::Defense1);
+        g.p[0].hp=40;g.p[1].hp=100;g.cards[bomb].revealed=true;
+        ok(g,0,"skill "+id(s)+" 2");ok(g,0,"final "+id(attack));check(g.p[1].hp==85&&g.p[0].hp==40,"wizard paid too early");
+        ok(g,1,"use "+id(steal)+" "+id(cost)+" "+id(bomb));
+        check(g.p[1].hp==65&&g.p[0].hp==40,"mechanic not resolved or wizard paid early");
+        ok(g,1,"end");check(!g.p[0].wizardReady&&g.p[0].hp==75,"Wizard 1 must recover 15+20 on no-final end");
+    }},
+    {"v1.2: Wizard 1 does not record cherry damage during a round without the opponent's play",[]{
+        auto g=board(); const int spell=hand(g,0,Kind::Skill1);
+        hand(g,1,Kind::Attack2);g.p[0].hp=50;g.p[1].cherry=1;
+        std::stable_partition(g.deck.begin(),g.deck.end(),[&](int n){return g.cards[n].kind==Kind::Mine;});
+        ok(g,0,"skill "+id(spell)+" 2");
+        check(g.phase==Phase::Cleanup&&g.p[0].wizardReady,"opening skill should wait across round");
+        ok(g,0,"done");ok(g,1,"done");
+        check(g.p[1].hp==80&&g.p[0].wizardDamage==0&&g.p[0].wizardReady,"cherry code damage must not count");
+    }},
+    {"v1.2: Scientist 2 does not revive an older second batch after a no-final turn",[]{
+        auto g=board();ready(g,2);g.p[0].hp=g.p[1].hp=100;
+        const int s=hand(g,1,Kind::Skill2), pearl=hand(g,0,Kind::Pearl), half=hand(g,1,Kind::Half);
+        ok(g,0,"final "+id(g.p[0].hand.front()));check(g.p[1].hp==90,"initial Attack1");
+        ok(g,1,"use "+id(half));ok(g,1,"end");check(g.p[1].hp==95,"Half should return 5");
+        ok(g,0,"use "+id(pearl));ok(g,0,"end");
+        ok(g,1,"skill "+id(s)+" 2");
+        check(g.p[0].hp==100&&g.p[1].hp==95&&g.protectLimit(0)==3,"replayed an older actual final or the pearl");
+    }},
+    {"Scientist 2 leaves the independent active 8848 damage in place",[]{
+        auto g=board(); ready(g,1);
+        const int bomb=hand(g,0,Kind::Bomb8848),a=hand(g,0,Kind::Attack2),r=hand(g,1,Kind::Skill2);
+        g.p[0].lastStolenTurn=4;g.p[1].hp=40;
+        ok(g,0,"use "+id(bomb));ok(g,0,"final "+id(a));check(g.p[1].hp==10,"normal final also settles the pending 8848");
+        ok(g,1,"skill "+id(r)+" 2");
+        check(g.p[1].hp==25&&g.p[0].hp==105,"redirect only the 15 point final, not 8848");
+    }},
+    {"Scientist 2 retains separate self-injury and defense in a net-zero HP second batch",[]{
+        auto g=board(); ready(g,1);g.p[0].hp=60;
+        const int f=hand(g,0,Kind::Defense1),d=hand(g,0,Kind::Delay),a=hand(g,1,Kind::Attack2);
+        const int dual=hand(g,0,Kind::Dual3),r=hand(g,1,Kind::Skill2);
+        ok(g,0,"final "+id(f)+" "+id(d));ok(g,1,"final "+id(a));
+        ok(g,0,"final "+id(dual));check(g.p[0].hp==45&&g.p[1].hp==95,"old defense plus new self-harm");
+        const auto& delta=g.lastFinal[0].original;
+        check(delta.hp[0]==0&&delta.attack[0]==10&&delta.restoredAttack[0]==5,"must preserve gross attack and resistance even at net zero");
+        ok(g,1,"skill "+id(r)+" 2");
+        check(g.p[0].hp==20&&g.p[1].hp==110,"replay must recompute for the new recipient");
     }},
     {"Preview does not commit HP or cards; it validates actual final inputs",[]{
         auto g=board();ready(g,1);int a=hand(g,0,Kind::Attack3),d=hand(g,0,Kind::Defense2);
         auto before=g.view(0);
-        auto r=g.act(0,"preview "+id(a));check(r.ok&&r.message.find("95")!=std::string::npos,"preview HP");
+        auto r=g.act(0,"preview "+id(a));check(r.ok&&r.message.find("25")!=std::string::npos&&r.message.find("伤害")!=std::string::npos,"preview attack damage");
         check(g.view(0)==before&&g.owns(0,a)&&g.p[1].hp==120,"preview changed real state");
         bad(g,0,"preview "+id(a)+" "+id(d));
         ok(g,0,"final "+id(a));check(g.p[1].hp==95,"actual final not matching preview");

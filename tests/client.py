@@ -94,6 +94,119 @@ assert f"B：HP {after_hit}/" in text
 assert "回复 " in text and "轮到 A 出牌。" in text
 print(f"local complete: seed={seed}; A final {a} ({attack_name}); B HP {before_hp} -> {after_hit}; B final {b} ({defense_name})")
 
+def terminal_client(binary, seed, script):
+    """Run a local game through a real PTY (Windows is covered by pipe tests)."""
+    if os.name == "nt":
+        return
+    import errno
+    import pty
+    import select
+    import time
+
+    master, slave = pty.openpty()
+    try:
+        try:
+            proc = subprocess.Popen(
+                [str(binary), "--local", "--seed", str(seed)], stdin=slave, stdout=slave, stderr=slave,
+                env={**os.environ, "TERM": "xterm"},
+            )
+        finally:
+            os.close(slave)
+        buf = b""
+
+        def expect(fragment):
+            nonlocal buf
+            needle = fragment.encode("utf-8")
+            end = time.monotonic() + 8
+            while needle not in buf:
+                remaining = end - time.monotonic()
+                if remaining <= 0 or not select.select([master], [], [], max(0, remaining))[0]:
+                    raise AssertionError(f"Expected {fragment!r}, got {buf.decode('utf-8', 'replace')!r}")
+                try:
+                    chunk = os.read(master, 16384)
+                except OSError as exc:
+                    if exc.errno != errno.EIO:
+                        raise
+                    chunk = b""
+                if not chunk:
+                    raise AssertionError(f"CLI exited waiting for {fragment!r}: {buf.decode('utf-8', 'replace')!r}")
+                buf += chunk
+            before, buf = buf.split(needle, 1)
+            return before.decode("utf-8", "replace")
+
+        def send(s):
+            os.write(master, s.encode("utf-8"))
+
+        try:
+            script(send, expect)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait(timeout=5)
+    finally:
+        os.close(master)
+
+def arrow_game(send, expect):
+    def handoff(seat):
+        expect(f"请把终端交给玩家 {seat}")
+        send("\r")
+        return expect(f"{seat}> ")
+
+    handoff("A")
+    send("heroes warrior wizard\r")
+    handoff("B")
+    send("heroes priest scientist\r")
+    handoff("A")
+    send("start\r")
+    expect("卡牌王 1.2 CLI")
+    draw = expect("A> ")
+    protected = next(i for i in re.findall(r"#(\d+) ", OWN.findall(draw)[-1]) if i != a)
+    send(f"drawmove {protected}\r")
+    expect("卡牌王 1.2 CLI")
+    expect("A> ")
+    send("done\r")
+    handoff("B")
+    send("done\r")
+    play = handoff("A")
+    assert "轮到 A 出牌。" in play and dict(HP.findall(play))["B"] == before_hp, play
+    ids = re.findall(r"#(\d+) ", OWN.findall(play)[-1])
+    send("\x1b[A")
+    expect("[手牌]")
+    expect("A> ")
+    send("\x1b[C")
+    expect("[保护牌]")
+    expect(f"{protected} ")
+    expect("A> ")
+    send("\x1b[C")
+    expect("[英雄]")
+    expect("战士")
+    expect("A> ")
+    send("\x1b[C")
+    expect("[手牌]")
+    expect("A> ")
+    for _ in range(ids.index(a)):
+        send("\x1b[B")
+        expect("A> ")
+    send(" ")
+    expect(f"[√] {a} {attack_name}")
+    expect("A> ")
+    send("\r")
+    shown = expect("回车确认同一动作")
+    assert "预览（尚未出牌）" in shown and f"{attack_name}：伤害 {damage} 点" in shown, shown
+    assert re.search(r"A：HP [^\r\n]+← 当前出牌", shown), shown
+    assert dict(HP.findall(shown))["B"] == before_hp, shown
+    assert a in dict(OWN_CARD.findall(OWN.findall(shown)[-1])), shown
+    expect("A> ")
+    send("\r")
+    applied = handoff("B")
+    assert "轮到 B 出牌。" in applied and dict(HP.findall(applied))["B"] == str(after_hit), applied
+    assert re.search(r"B：HP [^\r\n]+← 当前出牌", applied), applied
+    print("local PTY: arrow selection, protection and hero pages, preview, same action confirmed")
+
+
+terminal_client(EXE, seed, arrow_game)
+
+
 with socket.socket() as vacant:
     vacant.bind(("127.0.0.1", 0))
     port = str(vacant.getsockname()[1])
@@ -119,11 +232,26 @@ with tempfile.TemporaryDirectory() as work:
         host.await_text("A> ")
         guest.send("done")
         guest.await_text("轮到 A 出牌。")
-        host.send(f"final {a}")
+        host.send(f"preview {a}")
+        host.await_text("预览")
+        preview = host.await_text("A> ")
+        assert "未执行：" not in preview
+        assert dict(HP.findall(preview))["B"] == before_hp, "preview changed real HP"
+        assert a in dict(OWN_CARD.findall(OWN.findall(preview)[-1])), "preview spent the active player's card"
+        guest.await_text("B> ")
+        guest.send("view")
+        guest.await_text(f"B：HP {before_hp}/")
+        guest.await_text("B> ")
+        host.send("")
         host.await_text("轮到 B 出牌。")
         guest.send("view")
         guest.await_text(f"B：HP {after_hit}/")
-        guest.send(f"final {b}")
+        guest.send(f"preview {b}")
+        guest.await_text("预览")
+        preview = guest.await_text("B> ")
+        assert dict(HP.findall(preview))["B"] == str(after_hit), "preview healed before confirmation"
+        assert b in dict(OWN_CARD.findall(OWN.findall(preview)[-1]))
+        guest.send("")
         guest.await_text("第 3 回合")
         host.send("view")
         host.await_text("第 3 回合")
@@ -135,6 +263,80 @@ with tempfile.TemporaryDirectory() as work:
         if guest:
             guest.close()
         host.close()
+
+
+def first_batch_fixture():
+    # Choose from the real shuffled starting hand, not an injected engine state.
+    # The card must not be the last one (which would invoke the empty-hand rule).
+    for seed in range(1, 120):
+        ready = startup(seed, "")
+        hands = OWN.findall(ready)
+        if not hands or not re.search(r"第 1 轮，第 1 回合", ready):
+            continue
+        bomb = re.search(r"#(\d+) 8848[；\s]", hands[-1])
+        if bomb and hands[-1].count("#") > 1:
+            return seed, bomb[1]
+    raise AssertionError("no opening hand with 8848 and another card")
+
+
+def first_batch_local(seed, card):
+    # This is --local, not --script: pass the terminal by pressing Enter at
+    # every real handoff screen, including after ending without a second batch.
+    commands = [
+        "", "heroes warrior wizard", "", "heroes priest scientist",
+        "", "start", "done", "", "done", "",
+        "end", f"use {card}", "end", "", "quit",
+    ]
+    match = subprocess.run([EXE, "--local", "--seed", str(seed)],
+                           input=("\n".join(commands) + "\n").encode(),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=7, check=True)
+    trace = match.stdout.decode("utf-8").replace("\r", "")
+    assert trace.count("未执行：") == 1, trace[-4000:]
+    rejection, continued = trace.split("未执行：", 1)
+    assert "轮到 A 出牌。" in rejection and "第 1 轮，第 1 回合" in continued
+    assert "请把终端交给玩家 B" in continued and "轮到 B 出牌。" in continued
+    assert "第 1 轮，第 2 回合" in continued and "弃牌堆 1 张" in continued
+    assert dict(HP.findall(continued)) == dict(HP.findall(rejection))
+    assert "8848" in continued
+    assert not re.search(r"[AB] 打出(?:双向)?(?:攻击|防守)[一二三]级", continued), continued
+    print(f"--local first-batch-only: seed={seed}; end rejected before play; use {card} (8848) then end hands off to B unchanged HP")
+
+
+def first_batch_lan(seed, card):
+    with socket.socket() as vacant:
+        vacant.bind(("127.0.0.1", 0))
+        port = str(vacant.getsockname()[1])
+    with tempfile.TemporaryDirectory() as work:
+        home = Path(work)
+        host = Terminal(home/"host.log", "--host", "--port", port, "--code", "784135", "--seed", str(seed))
+        guest = None
+        try:
+            host.await_text("等待玩家 B")
+            guest = Terminal(home/"guest.log", "--join", "127.0.0.1", "--port", port, "--code", "784135")
+            guest.await_text("B> "); host.await_text("A> ")
+            host.send("heroes warrior wizard"); host.await_text("A> ")
+            guest.send("heroes priest scientist"); guest.await_text("B> ")
+            host.send("start"); host.await_text("摸牌：")
+            host.send("done"); host.await_text("A> ")
+            guest.send("done"); guest.await_text("轮到 A 出牌。")
+            before = dict(HP.findall(guest.text()))
+            host.send("end"); host.await_text("未执行："); host.await_text("A> ")
+            host.send(f"use {card}"); host.await_text("弃牌堆 1 张"); host.await_text("A> ")
+            host.send("end"); host.await_text("第 1 轮，第 2 回合")
+            guest.send("view"); trace = guest.await_text("轮到 B 出牌。")
+            assert "弃牌堆 1 张" in trace and dict(HP.findall(trace)) == before
+            assert host.text().count("未执行：") == 1 and "未执行：" not in trace
+            assert not re.search(r"[AB] 打出(?:双向)?(?:攻击|防守)[一二三]级", trace), trace
+            print(f"LAN first-batch-only: seed={seed}; rejected empty end, accepted 8848 then end; B's actual client now acts")
+        finally:
+            if guest:
+                guest.close()
+            host.close()
+
+
+batch_seed, batch_card = first_batch_fixture()
+first_batch_local(batch_seed, batch_card)
+first_batch_lan(batch_seed, batch_card)
 
 
 def finish_match(seed):
