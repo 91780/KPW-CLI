@@ -1,0 +1,49 @@
+name: KPW Windows Live ConPTY
+on:
+  push:
+    branches: [kpw-cli-v1.2-live-windows]
+    paths: [.github/workflows/windows-live-smoke.yml]
+permissions: {}
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 18
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Fetch and verify frozen public source
+        run: |
+          Invoke-WebRequest 'https://raw.githubusercontent.com/91780/KPW-CLI/93b60c6b08d2efd888eadc5522f06f809c56dc0a/KPW-CLI-v1.2-live-source.zip' -OutFile source.zip
+          if ((Get-FileHash source.zip -Algorithm SHA256).Hash -ine '89e4b09ec92c91ae042a1cdd80a887ad9f7cd6a4f4e6010cec6b2a68fecd02d7') { throw 'Frozen source hash mismatch' }
+          Expand-Archive source.zip .
+      - name: Build MSVC Release x64
+        run: |
+          cmake -S KPW-CLI-v1.2-live-source -B build -G 'Visual Studio 17 2022' -A x64 -DBUILD_TESTING=ON
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build --config Release --parallel
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Run rules and full local and TCP games
+        run: ctest --test-dir build -C Release --output-on-failure --verbose
+      - name: Run actual Windows ConPTY keyboard smoke
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /utf-8 /W4 KPW-CLI-v1.2-live-source\tests\windows_live.cpp /Fe:windows_live.exe
+          if errorlevel 1 exit /b 1
+          windows_live.exe "%CD%\build\Release\KPW-CLI.exe"
+          if errorlevel 1 exit /b 1
+      - name: Package verified standalone Windows executable
+        run: |
+          New-Item -ItemType Directory package | Out-Null
+          Copy-Item build/Release/KPW-CLI.exe,KPW-CLI-v1.2-live-source/README.md,KPW-CLI-v1.2-live-source/LICENSES.md -Destination package
+          Copy-Item -Recurse KPW-CLI-v1.2-live-source/licenses -Destination package
+          Compress-Archive -Path package/* -DestinationPath KPW-CLI-v1.2-live-Windows-x64.zip
+          Get-FileHash KPW-CLI-v1.2-live-Windows-x64.zip -Algorithm SHA256
+      - uses: actions/upload-artifact@v6
+        with:
+          name: KPW-CLI-v1.2-live-Windows-x64
+          path: KPW-CLI-v1.2-live-Windows-x64.zip
+          compression-level: 0
+          if-no-files-found: error
