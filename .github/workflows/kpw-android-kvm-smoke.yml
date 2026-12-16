@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 18
     steps:
-      - name: Rebuild and exercise the embedded keyboard and two-finger zoom
+      - name: Rebuild and check Android arrows, live arithmetic, confirmation and two-finger zoom
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -47,9 +47,9 @@ jobs:
             exit 1
           fi
           curl --fail --silent --show-error --location --retry 2 --max-time 60 \
-            https://raw.githubusercontent.com/91780/KPW-CLI/796324a354aae047bcda42ecca1c3cd0894b3aa3/KPW-CLI-v1.2-Android-test.2-source.zip \
+            https://raw.githubusercontent.com/91780/KPW-CLI/29a09c30d1ebb87c8396f16041b8634894d048c5/KPW-CLI-v1.2-Android-test.3-source.zip \
             --output "$tmp/source.zip"
-          echo "0388e83f8cc402b7df3c67a7df7f588171baf3e2313aff0028ff934478f59b0d  $tmp/source.zip" | sha256sum --check
+          echo "7b7d84f49d13933a43d803dd48446969d7fe0a99d0fb29a2dc96b64a8373e6fd  $tmp/source.zip" | sha256sum --check
           unzip -q "$tmp/source.zip" -d "$tmp"
           mkdir -p "$tmp/avd"
           # The rebuilt APK stays on this runner. The build script creates an ephemeral test key.
@@ -93,7 +93,7 @@ jobs:
           adb -s emulator-5556 shell cmd connectivity airplane-mode enable
           test "$(adb -s emulator-5556 shell settings get global airplane_mode_on | tr -d '\r')" = 1
           echo "Emulator is offline. Testing the embedded keyboard without network."
-          if ! timeout 300 python3 -u "$source_dir/android/tests/ui.py" "$tmp/rebuilt.apk" \
+          if ! timeout 420 python3 -u "$source_dir/android/tests/ui.py" "$tmp/rebuilt.apk" \
               --serial emulator-5556 --helper "$source_dir/android/tests/kpw-pinch.jar"; then
             adb -s emulator-5556 logcat -d -t 100 AndroidRuntime:E '*:S' | tail -n 40 || true
             exit 1
