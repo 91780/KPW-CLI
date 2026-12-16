@@ -99,12 +99,16 @@ def terminal_client(binary, seed, script):
     if os.name == "nt":
         return
     import errno
+    import fcntl
     import pty
     import select
+    import struct
+    import termios
     import time
 
     master, slave = pty.openpty()
     try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 96, 0, 0))
         try:
             proc = subprocess.Popen(
                 [str(binary), "--local", "--seed", str(seed)], stdin=slave, stdout=slave, stderr=slave,
@@ -193,9 +197,16 @@ def arrow_game(send, expect):
     send("\r")
     shown = expect("回车确认同一动作")
     assert "预览（尚未出牌）" in shown and f"{attack_name}：伤害 {damage} 点" in shown, shown
-    assert re.search(r"A：HP [^\r\n]+← 当前出牌", shown), shown
-    assert dict(HP.findall(shown))["B"] == before_hp, shown
-    assert a in dict(OWN_CARD.findall(OWN.findall(shown)[-1])), shown
+    assert f"对手：当前 HP {before_hp}，预计 HP {after_hit}" in shown, shown
+    assert "最近结算" not in shown and "你的手牌" not in shown, shown
+    expect("A> ")
+    send("\x1b")
+    recovered = expect("A> ")
+    assert re.search(r"A：HP [^\r\n]+← 当前出牌", recovered), recovered
+    assert dict(HP.findall(recovered))["B"] == before_hp, recovered
+    assert f"[√] {a} {attack_name}" in recovered, recovered
+    send("\r")
+    expect("回车确认同一动作")
     expect("A> ")
     send("\r")
     applied = handoff("B")
@@ -205,6 +216,158 @@ def arrow_game(send, expect):
 
 
 terminal_client(EXE, seed, arrow_game)
+
+def keyboard_feedback(send, expect):
+    """Replay the Linux playtest, including the small terminal and cross-zone selection."""
+    def command(command, seat):
+        send(command + "\r")
+        expect("卡牌王 1.2 CLI")
+        return expect(f"{seat}> ")
+
+    def handoff(seat):
+        expect(f"请把终端交给玩家 {seat}")
+        send("\r")
+        return expect(f"{seat}> ")
+
+    def press(key, seat):
+        send(key)
+        return expect(f"{seat}> ")
+
+    def choose(id, zone, seat):
+        frame = press("\x1b[A", seat)
+        if zone == "保护牌":
+            frame = press("\x1b[C", seat)
+        active = frame[frame.rfind("\x1b[2J"):]
+        assert f"[{zone}]" in active, active
+        options = re.findall(r"^ (?:> |  )(?:\[√\] )?(\d+) ", active.replace("\r", ""), re.M)
+        index = options.index(str(id))
+        for _ in range(index):
+            press("\x1b[B", seat)
+        return press(" ", seat)
+
+    handoff("A")
+    send("heroes warrior wizard\r")
+    handoff("B")
+    send("heroes priest scientist\r")
+    handoff("A")
+    command("hp 35", "A")
+    command("start", "A")
+    command("drawmove 19", "A")
+    selected = choose(50, "手牌", "A")
+    assert "[√] 50 偷子" in selected
+    plain_enter = press("\r", "A")
+    assert "回车不会打出选中的牌" in plain_enter and "Ctrl+G" in plain_enter, plain_enter
+    assert "回车预览" not in plain_enter and "[√] 50 偷子" in plain_enter, plain_enter
+    drew_eggplant = press("u", "A")
+    assert "#55 变身茄子" in drew_eggplant and "#50 偷子" not in OWN.findall(drew_eggplant)[-1]
+    send("\x07")
+    draw_b = handoff("B")
+    assert "摸牌：" in draw_b
+    command("drawmove 34", "B")
+    send("done\r")
+    handoff("A")
+    choose(55, "手牌", "A")
+    eggplant = press("u", "A")
+    assert "请选择要模仿的对手原始英雄" in eggplant and "1 牧师" in eggplant and "2 科学家" in eggplant, eggplant
+    assert "你的手牌" not in eggplant and "未执行：" not in eggplant
+    cancelled = press("\x1b", "A")
+    assert "[√] 55 变身茄子" in cancelled and "临时牧师" not in cancelled, cancelled
+    press("u", "A")
+    transformed = press("\r", "A")
+    assert "的变身茄子变成临时牧师" in transformed and "#55 变身茄子" not in OWN.findall(transformed)[-1]
+    selected_card = choose(37, "手牌", "A")
+    assert "[√] 37 " in selected_card
+    protected = press("\x1b[C", "A")
+    assert "[保护牌]" in protected and "19 双向攻击一级" in protected
+    press(" ", "A")
+    press("\r", "A")
+    returned = press("\x1b", "A")
+    assert "[√] 19 双向攻击一级" in returned, returned
+    returned = press("\x1b[D", "A")
+    assert "[√] 37 " in returned, returned
+    press("\r", "A")
+    send("\r")
+    handoff("B")
+    choose(69, "手牌", "B")
+    hero = press("\x1b[B", "B")
+    assert " > 2 科学家" in hero, hero
+    assigned = press(" ", "B")
+    assert "2技能牌 → 科学家（反转并重算对手上一回合的第二批出牌）" in assigned, assigned
+    press("u", "B")
+    send("end\r")
+    handoff("A")
+    send("final 1 39\r")
+    handoff("B")
+    command("use 60", "B")
+    choose(54, "手牌", "B")
+    copy = press("u", "B")
+    assert "分身：请选择要模仿的另一张牌" in copy and "保护位 #34 防守三级" in copy, copy
+    press("\x1b[B", "B")
+    copied = press("\r", "B")
+    assert "#54 防守三级" in OWN.findall(copied)[-1], copied
+    choose(30, "手牌", "B")
+    turn_four = press("\r", "B").split("\x1b[2J")[-1]
+    assert len(turn_four.splitlines()) <= 28, turn_four
+    assert "你：当前 HP 5，预计 HP 25" in turn_four and "对手：当前 HP 15，预计 HP -5" in turn_four
+    assert "抵御 10 点伤害" in turn_four and "回复 10 点 HP" in turn_four and "两败俱伤：伤害 20 点" in turn_four
+    assert "最近结算" not in turn_four and "回车确认同一动作" in turn_four and "Esc 返回选牌" in turn_four
+    send("\r")
+    applied = handoff("A")
+    assert dict(HP.findall(applied)) == {"A": "-5", "B": "25"}, applied
+    cleanup = command("discard 57", "A")
+    assert "如果还有下一轮，由 B 先手" in cleanup and "下轮先手 B" not in cleanup
+    send("done\r")
+    handoff("B")
+    send("done\r")
+    expect("结果：B 获胜。")
+    print("local PTY 96x28: draw shortcut, Eggplant and Copy targets, preserved hand + protection, skill binding, short defense preview, full result")
+
+terminal_client(EXE, 167, keyboard_feedback)
+
+def keyboard_steal(send, expect):
+    """The target screen must not show or accept private opponent card identities."""
+    def handoff(seat):
+        expect(f"请把终端交给玩家 {seat}")
+        send("\r")
+        return expect(f"{seat}> ")
+
+    def press(key):
+        send(key)
+        return expect("A> ")
+
+    handoff("A")
+    send("heroes warrior wizard\r")
+    handoff("B")
+    send("heroes priest scientist\r")
+    handoff("A")
+    send("start\r")
+    expect("摸牌：")
+    expect("A> ")
+    send("done\r")
+    handoff("B")
+    send("done\r")
+    original = handoff("A")
+    assert "对手手牌（5）: 5 张背面朝上" in original, original
+    press("\x1b[A")
+    press("\x1b[B")
+    press("\x1b[B")
+    assert "[√] 46 顺手牵羊" in press(" ")
+    cost = press("u")
+    assert "选一张牌作为费用" in cost and " > 手牌 #23 双向攻击三级" in cost and "#46 " not in cost, cost
+    opponent = press("\r")
+    assert "随机拿一张背面朝上的对手手牌" in opponent and "费用 #23" in opponent, opponent
+    assert re.findall(r"#(\d+)", opponent) == ["23"], opponent
+    returned = press("\x1b")
+    assert "[√] 46 顺手牵羊" in returned and "#23 双向攻击三级" in returned
+    press("u")
+    press("\r")
+    result = press("\r")
+    assert re.search(r"对手手牌（4）: 4 张背面朝上", result), result
+    assert "#23 " not in OWN.findall(result)[-1] and "#46 " not in OWN.findall(result)[-1], result
+    assert "本回合已实际出牌" in result and "未执行：" not in result, result
+    print("local PTY: Steal cost and blind target, Escape refunds pending choices, opponent hidden IDs stay hidden")
+
+terminal_client(EXE, 1, keyboard_steal)
 
 
 with socket.socket() as vacant:
@@ -373,7 +536,7 @@ def finish_match(seed):
                     tray = OWN.findall(frame)
                     unusable = re.search(r"#(\d+) 偷子", tray[-1]) if tray else None
                     cmd=f"done {unusable[1]}" if unusable else "done"
-                elif "轮末整理，下轮先手" in frame:
+                elif "轮末整理。" in frame:
                     cmd="done"
                 elif "请输入 guess" in frame:
                     cmd="guess 1"

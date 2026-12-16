@@ -1,4 +1,5 @@
 #include "game.hpp"
+#include "terminal.hpp"
 #include <algorithm>
 #include <functional>
 #include <iostream>
@@ -39,13 +40,14 @@ int main() {
         const auto before=g;
         const auto result=g.act(0,"preview "+id(dual));
         check(result.ok,"legal dual preview");
-        const auto yours=result.message.find("你"), theirs=result.message.find("对手");
-        check(yours!=std::string::npos&&theirs!=std::string::npos,"separate viewers in preview");
-        const auto first=std::min(yours,theirs), second=std::max(yours,theirs);
-        const auto a=result.message.substr(first,second-first), b=result.message.substr(second);
-        const auto& self=yours<theirs?a:b; const auto& rival=yours<theirs?b:a;
-        check(self.find("伤害")!=std::string::npos&&self.find("5")!=std::string::npos,"dual self damage is five");
-        check(rival.find("伤害")!=std::string::npos&&rival.find("15")!=std::string::npos,"dual rival damage is fifteen");
+        const auto yours=result.message.find("\n你：\n"), theirs=result.message.find("\n对手：\n");
+        check(yours!=std::string::npos&&theirs!=std::string::npos&&yours<theirs,"separate detail sections in preview");
+        const auto self=result.message.substr(yours,theirs-yours), rival=result.message.substr(theirs);
+        check(self.find("伤害 5 点")!=std::string::npos,"dual self damage is five");
+        check(rival.find("伤害 15 点")!=std::string::npos,"dual rival damage is fifteen");
+        check(result.message.find("你：当前 HP 120，预计 HP 115")!=std::string::npos&&
+              result.message.find("对手：当前 HP 120，预计 HP 105")!=std::string::npos,
+              "summary independently gives both current and expected HP");
         check(g.phase==before.phase&&g.actor==before.actor&&g.turn==before.turn&&g.round==before.round&&
               g.rng==before.rng&&g.events==before.events&&g.deck==before.deck&&g.discard==before.discard&&
               g.lastFinalTurn==before.lastFinalTurn&&g.view(0)==before.view(0)&&g.view(1)==before.view(1),
@@ -81,9 +83,30 @@ int main() {
         check(result.ok&&result.message.find("待结算")!=std::string::npos&&result.message.find("猜")!=std::string::npos,
               "the unresolved guess is identified as conditional");
         check(result.message.find(info(g.cards[secret].kind).name)==std::string::npos&&
-              result.message.find("25") == std::string::npos,"no enemy hidden card or committed damage while guess is unresolved");
+              result.message.find("伤害 25 点")==std::string::npos&&
+              result.message.find("预计 HP 待猜牌后结算")!=std::string::npos,
+              "no enemy hidden card or speculative damage while guess is unresolved");
         check(g.p[1].guessReady&&g.pending.player==-1&&g.view(0)==mine&&g.view(1)==theirs&&g.events==events,
               "preview does not open or consume the real guess");
+    }},
+    {"Preview scrolls long details without moving HP and controls",[]{
+        CardPicker picker;
+        picker.previewLines={"预览（尚未出牌）","你：当前 HP 35，预计 HP 25","对手：当前 HP 15，预计 HP 0"};
+        for(int i=1;i<=40;++i)picker.previewLines.push_back("结算明细第 "+std::to_string(i)+" 项");
+        const auto first=picker.previewScreen(96,28);
+        check(first.find("结算明细第 1 项")!=std::string::npos&&first.find("结算明细第 40 项")==std::string::npos,
+              "beginning of preview shows the first page");
+        std::string end;
+        for(int n=0;n<40;++n)end=picker.previewScreen(96,28,1);
+        check(end.find("结算明细第 40 项")!=std::string::npos&&end.find("结算明细第 1 项")==std::string::npos,
+              "long details can be scrolled to the bottom");
+        for(const auto& page:{first,end}){
+            check(std::count(page.begin(),page.end(),'\n')+1<=28,"preview and prompt fit a 28-row screen");
+            check(page.find("你：当前 HP 35，预计 HP 25")!=std::string::npos&&
+                  page.find("对手：当前 HP 15，预计 HP 0")!=std::string::npos&&
+                  page.find("回车确认同一动作；Esc 返回选牌。")!=std::string::npos,
+                  "summary and controls stay visible at each scroll position");
+        }
     }},
     {"75 cards; initial mine fills a draw slot",[]{
         Game g;check(g.deck.size()==75,"deck count");
