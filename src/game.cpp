@@ -32,7 +32,6 @@ Game::Game(std::uint32_t seed):rng(seed) {
 }
 void Game::say(std::string t){
     events.push_back(std::move(t));
-    if(events.size()>100) events.erase(events.begin(),events.begin()+20);
 }
 bool Game::inHand(int i,int id) const { return i>=0&&i<2&&lifecycle_contains(p[i].hand,id); }
 bool Game::owns(int i,int id) const {
@@ -120,7 +119,7 @@ void Game::beginRound(){
     ++round;
     phase=Phase::Draw; actor=first;
     for(auto& q:p){
-        q.drawDone=false; q.cleanupDone=false; q.optionalDiscard=false; q.handLimit=5;
+        q.drawDone=false; q.cleanupDone=false; q.optionalDiscard=false; q.playedThisTurn=false; q.handLimit=5;
         q.pearlUntil.erase(std::remove_if(q.pearlUntil.begin(),q.pearlUntil.end(),[&](int n){return n<round;}),q.pearlUntil.end());
     }
     std::array<int,10> deal{0,0,0,0,0,1,1,1,1,1};
@@ -160,14 +159,14 @@ void Game::beginTurn(int i){
     int skipped=0;
     for(;;){
         phase=Phase::Play; actor=i; ++turn;
-        auto& q=p[i]; q.effectUsed=false; q.skillFired={}; q.playedKind={};
+        auto& q=p[i]; q.effectUsed=false; q.playedThisTurn=false; q.skillFired={}; q.playedKind={};
         if(p[0].hand.empty()||p[1].hand.empty()){
             int out=p[0].hand.empty()&&p[1].hand.empty()?i:p[0].hand.empty()?0:1;
             beginCleanup(1-out);return;
         }
         if(hasLegal(i)){say("轮到 "+p[i].name+" 出牌。");return;}
         say(p[i].name+" 没有合法出牌，由系统结束这一回合。");
-        p[i].incomingAttack=p[i].incomingMechanic=p[i].incomingAttackHealed=0;
+        finishWizard(i);
         if(++skipped==2){beginCleanup(1-i);return;}
         i=1-i;
     }
@@ -178,13 +177,18 @@ void Game::beginCleanup(int next,bool magic){
     wantsSacrifice={false,false}; sacrificeSlot={0,0};
     say("进入轮末整理。");
 }
+void Game::notePreview(int whose,std::string item) {
+    if(previewing) previewEvents[whose].push_back(std::move(item));
+}
 void Game::endTurn(int i){
     finishWizard(i);
+    p[i].playedThisTurn=false;
     p[i].incomingAttack=p[i].incomingMechanic=p[i].incomingAttackHealed=0;
     if(p[0].hand.empty()||p[1].hand.empty()){
         int out=p[0].hand.empty()&&p[1].hand.empty()?i:p[0].hand.empty()?0:1;
+        // The preview may enter cleanup, but never completes it.
         beginCleanup(1-out);
-    } else beginTurn(1-i);
+    } else if(!previewing) beginTurn(1-i);
 }
 void Game::afterAction(int i){
     if(phase==Phase::Play && (p[0].hand.empty()||p[1].hand.empty())){
@@ -219,13 +223,38 @@ Result Game::act(int i,std::string_view line){
         Game next=*this;
         auto words=lifecycle_tokens(line);
         const bool preview=!words.empty()&&words.front()=="preview";
-        if(preview) words.front()="final";
+        if(preview) {
+            words.front()="final";
+            next.previewing=true;
+            next.previewEvents={};
+        }
         next.execute(i,words); next.checkInvariants();
         if(preview) {
-            if(next.phase==Phase::Guess||next.phase==Phase::ChooseGuess)
-                return {true,"预览：出牌合法，须先让对手猜牌，尚不能确定 HP。"};
-            return {true,"预览（尚未出牌）：A HP "+std::to_string(next.p[0].hp)
-                       +"，B HP "+std::to_string(next.p[1].hp)+"。"};
+            std::ostringstream result;
+            result<<"预览（尚未出牌）";
+            const bool guessing=next.phase==Phase::Guess||next.phase==Phase::ChooseGuess;
+            for(int seat:{i,1-i}){
+                result<<"\n"<<(seat==i?"你":"对手")<<"：当前 HP "<<p[seat].hp<<"，预计 HP ";
+                if(guessing)result<<"待猜牌后结算";
+                else result<<next.p[seat].hp;
+            }
+            if(guessing) {
+                result<<"\n待结算，须先让对手猜牌，尚不能确定 HP（伤害、抵御与回复）。";
+            } else {
+                for(int seat:{i,1-i}) {
+                    result<<"\n"<<(seat==i?"你":"对手")<<"：";
+                    if(next.previewEvents[seat].empty()) result<<" 没有本次立即结算的 HP 变化。";
+                    else for(const auto& item:next.previewEvents[seat]) result<<"\n  "<<item;
+                }
+                if(next.p[i].delayed.size()>0) result<<"\n高ping战神挂起的效果须等后续实际提交第二批才结算。";
+                if(next.phase==Phase::Cleanup && !p[i].hand.empty() && next.p[i].hand.empty()) {
+                    result<<"\n确认出牌后，你的手牌会用完，本轮将进入轮末整理。";
+                    if(p[i].cherry>0 || p[1-i].cherry>0)
+                        result<<"\n轮末待结算的樱桃炸弹：你 "<<p[i].cherry<<" 枚，对手 "<<p[1-i].cherry<<" 枚。"
+                              <<"这部分伤害未计入上面的预计 HP。";
+                }
+            }
+            return {true,result.str()};
         }
         *this=std::move(next); return {true,{}};
     } catch(const std::exception& e){return {false,e.what()};}
@@ -394,6 +423,13 @@ void Game::execute(int i,const std::vector<std::string>& words){
         }return;
     }
     need(play&&i==actor,"现在不是你的出牌回合。");
+    if(c=="end"){
+        requireArgCount(a,0,0);
+        need(q.playedThisTurn,"本回合还没有实际出牌，不能主动结束。");
+        resolveAuxDamage(i);
+        endTurn(i);
+        return;
+    }
     if(c=="final"){requireArgCount(a,1,12);submitFinal(i,a);return;}
     if(c=="sacrifice"){requireArgCount(a,1,1);useSacrifice(i,availableHero(i,a[0]));return;}
     if(c=="discard"){
@@ -408,7 +444,7 @@ void Game::execute(int i,const std::vector<std::string>& words){
         requireArgCount(a,1,6);int card=id(0);need(owns(i,card),"你没有这张牌。");
         useMechanic(i,card,vargs(1));return;
     }
-    throw std::runtime_error("出牌可用 use、skill、final、sacrifice、discard、move、exchange。");
+    throw std::runtime_error("出牌可用 use、skill、final、end、sacrifice、discard、move、exchange。");
 }
 void Game::checkInvariants() const {
     if(cards.size()!=76) throw std::logic_error("牌组数量不对。");
@@ -440,22 +476,50 @@ int Game::focused() const {
     if(phase==Phase::Guess)return 1-pending.player;
     return actor;
 }
+std::string Game::battleLog(const std::string& command) const {
+    const auto words=lifecycle_tokens(command);
+    constexpr std::size_t perPage=8;
+    const auto pages=std::max<std::size_t>(1,(events.size()+perPage-1)/perPage);
+    std::size_t page=1;
+    if(words.size()==2){
+        const auto& s=words[1];
+        const auto result=std::from_chars(s.data(),s.data()+s.size(),page);
+        if(result.ec!=std::errc{}||result.ptr!=s.data()+s.size())page=0;
+    }
+    if(words.size()>2||page==0||page>pages)
+        throw std::runtime_error("输入 log 查看最新战报，或输入 log 页码。页码范围：1 至 "+std::to_string(pages)+"。");
+    std::ostringstream out;
+    out<<"公开战报（第 "<<page<<" / "<<pages<<" 页）\n";
+    const auto end=events.size()-(page-1)*perPage;
+    const auto from=end>perPage?end-perPage:0;
+    if(end==from)out<<"  本局还没有战报。\n";
+    for(std::size_t j=from;j<end;++j)out<<"  "<<events[j]<<"\n";
+    out<<"回车返回牌桌。";
+    if(pages>1)out<<"输入 log 页码查看其他页，第 1 页最新。";
+    return out.str();
+}
 std::string Game::view(int i) const {
     if(i<0||i>1)return {};
     const auto& q=p[i];
     const auto& e=p[1-i];
     std::ostringstream o;
-    o<<"卡牌王 CLI 开发版 | 第 "<<round<<" 轮，第 "<<turn<<" 回合 | 牌堆 "<<deck.size()<<" 张，弃牌堆 "<<discard.size()<<" 张\n";
-    const auto status=[&](const Player& x){
+    o<<"卡牌王 1.2 CLI | 第 "<<round<<" 轮，第 "<<turn<<" 回合 | 牌堆 "<<deck.size()<<" 张，弃牌堆 "<<discard.size()<<" 张\n";
+    int current=-1;
+    if(phase==Phase::Play) current=actor;
+    else if(phase==Phase::OfferCombo) current=comboActor;
+    else if(phase==Phase::MagicManage) current=magicActor;
+    else if(phase==Phase::ChooseGuess||phase==Phase::Guess) current=pending.player;
+    const auto status=[&](const Player& x,int seat){
         o<<"  "<<x.name<<"：HP "<<x.hp<<"/"<<maxHP<<", 牧师抵御 "<<x.shield<<" 次";
         if(x.cherry)o<<"，樱桃炸弹 "<<x.cherry<<" 枚";
         if(x.blockSkill)o<<"，下一次符合条件的技能受限";
         if(x.guessReady)o<<"，等待猜牌";
+        if(seat==current)o<<" ← 当前出牌";
         o<<"\n  英雄：";
         for(std::size_t j=0;j<x.heroes.size();++j){const auto& h=x.heroes[j];o<<" ["<<j+1<<"]"<<heroName(h.hero);if(h.egg)o<<"（临时）";if(!h.alive)o<<"（已离场）";}
         o<<"\n";
     };
-    status(q);status(e);
+    status(q,i);status(e,1-i);
     auto zone=[&](const char* title,const std::vector<int>& z,bool own,bool all=false){
         o<<title<<"（"<<z.size()<<"）:";
         if(z.empty()){o<<" 无\n";return;}
@@ -487,9 +551,11 @@ std::string Game::view(int i) const {
     case Phase::Play: {
         o<<"轮到 "<<p[actor].name<<" 出牌。\n";
         if(actor!=i)break;
-        o<<"use 牌号 [参数]；skill 牌号 英雄号 [目标]；final 牌号 [牌号 或 牌号:英雄号]；sacrifice 英雄号。\n";
+        o<<"use 牌号 [参数]；skill 牌号 英雄号 [目标]；final 牌号 [牌号 或 牌号:英雄号] 提交第二批；sacrifice 英雄号。\n";
         o<<"想先核对伤害可用 preview，跟 final 用相同的参数。\n";
         o<<"move 牌号 切换保护位，exchange 放入的牌号 / 取回的牌号，discard 牌号 丢弃允许自由丢弃的牌。\n";
+        if(q.playedThisTurn)o<<"本回合已实际出牌：end 可直接结束，不提交第二批。\n";
+        else o<<"还未实际出牌，不能主动结束；也可以直接用 final 提交第二批。\n";
         if(q.effectUsed)o<<"本回合已使用一张效果牌。\n";
         if(q.pending8848)o<<"8848 待结算机制伤害："<<q.pending8848<<"。\n";
         break;
@@ -512,9 +578,15 @@ std::string Game::view(int i) const {
         }else o<<"等待对方猜等级。\n";
         break;
     case Phase::Cleanup:
-        o<<"轮末整理，下轮先手 "<<p[nextFirst].name<<"。保护位下轮容量 "<<nextProtectLimit(i)<<"。\n";
+        o<<"轮末整理。如果还有下一轮，由 "<<p[nextFirst].name<<" 先手，保护位容量为 "<<nextProtectLimit(i)<<"。\n";
         if(wantsSacrifice[i])o<<"已登记献祭，将在双方整理完成后处理。\n";
-        if(magicCleanup)o<<"魔丸结束后的容量检查：只允许取回超额的保护牌，再输入 done。\n";else o<<"move 或 exchange 调整；符合条件时可 sacrifice 英雄号；done 确认。\n";break;
+        if(q.cleanupDone)o<<"你已完成整理，正在等待对手。\n";
+        else{
+            if(magicCleanup)o<<"魔丸结束后的容量检查：只允许取回超额的保护牌。\n";
+            else o<<"move 或 exchange 调整保护位；符合条件时可 sacrifice 英雄号。\n";
+            o<<"按 Ctrl+G 或输入 done 完成整理。\n";
+        }
+        break;
     case Phase::DuelVote:o<<"请用 vote draw 或 vote extra 投票。\n";break;
     case Phase::DuelRps:o<<"猜拳五局三胜：rps rock|paper|scissors。\n";break;
     case Phase::DuelSetup: if(i==actor)o<<(duelSetup?"猜拳胜者设置加赛：extra HP 目标牌数。\n":"猜拳胜者选择：vote draw 或 vote extra。\n");else o<<"等待猜拳胜者选择。\n";break;

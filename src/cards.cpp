@@ -22,7 +22,7 @@ bool isAttack(Kind c) { return c>=Kind::Attack1 && c<=Kind::Dual3; }
 bool isDefense(Kind c) { return c>=Kind::Defense1 && c<=Kind::Defense3; }
 bool isSkill(Kind c) { return c>=Kind::Skill1 && c<=Kind::Skill3; }
 bool freeDiscard(Kind c) {
-    return c==Kind::Double || c==Kind::Steal || c==Kind::Bomb8848 ||
+    return c==Kind::Double || c==Kind::Half || c==Kind::Steal || c==Kind::Bomb8848 ||
            c==Kind::Eggplant || c==Kind::Delay;
 }
 int rank(Kind c) { return info(c).level; }

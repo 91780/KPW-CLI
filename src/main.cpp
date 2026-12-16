@@ -1,4 +1,5 @@
 #include "game.hpp"
+#include "terminal.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -13,6 +14,7 @@ constexpr Socket bad_socket=INVALID_SOCKET;
 static void close_sock(Socket fd){ closesocket(fd); }
 #else
 #include <sys/socket.h>
+#include <sys/ioctl.h>
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <unistd.h>
@@ -29,6 +31,7 @@ static void close_sock(Socket fd){ close(fd); }
 #include <iostream>
 #include <mutex>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -125,7 +128,9 @@ struct LiveInput {
 #ifndef _WIN32
     termios previous{};
 #endif
-    LiveInput(){
+    CardPicker picker;
+    explicit LiveInput(bool enable=true){
+        if(!enable)return;
 #ifdef _WIN32
         DWORD mode=0;
         active=GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE),&mode)
@@ -144,13 +149,36 @@ struct LiveInput {
         if(active) tcsetattr(STDIN_FILENO,TCSANOW,&previous);
 #endif
     }
+    static std::pair<int,int> screenSize(){
+#ifdef _WIN32
+        CONSOLE_SCREEN_BUFFER_INFO info{};
+        if(GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE),&info))
+            return {info.srWindow.Right-info.srWindow.Left+1,info.srWindow.Bottom-info.srWindow.Top+1};
+#else
+        winsize info{};
+        if(ioctl(STDOUT_FILENO,TIOCGWINSZ,&info)==0&&info.ws_col&&info.ws_row)return {info.ws_col,info.ws_row};
+#endif
+        return {96,28};
+    }
     template<class Fetch> bool line(const char* label,std::string& command,std::string& shown,Fetch&& fetch) {
         command.clear();
+        picker.sync(shown);
         if(!active){
             std::cout<<shown<<"\n"<<label<<std::flush;
             return read_line(command);
         }
-        auto display=[&]{ std::cout<<"\033[2J\033[H"<<shown<<"\n"<<label<<command<<std::flush; };
+        auto display=[&](int scroll=0){
+            std::cout<<"\033[2J\033[H";
+            const auto [columns,height]=screenSize();
+            const auto battleLog=CardPicker::logExcerpt(shown);
+            if(!picker.pending.empty()){
+                std::cout<<picker.previewScreen(columns,height,scroll);
+            }else if(picker.target!=CardPicker::Target::None)std::cout<<picker.overlay();
+            else if(!battleLog.empty())std::cout<<battleLog;
+            else if(height<=26&&picker.canCompact())std::cout<<picker.compactTable(shown,columns,height);
+            else std::cout<<shown<<picker.overlay()<<"\n";
+            std::cout<<label<<command<<std::flush;
+        };
         auto redraw=[&]{ std::cout<<"\r\033[K"<<label<<command<<std::flush; };
         display();
         auto due=std::chrono::steady_clock::now()+std::chrono::seconds(1);
@@ -159,7 +187,13 @@ struct LiveInput {
 #ifdef _WIN32
             if(_kbhit()){
                 ch=_getwch();
-                if(ch==0||ch==224){(void)_getwch();ch=-1;}
+                if(ch==0||ch==224){
+                    switch(_getwch()){
+                    case 72:ch=CardPicker::up;break;case 80:ch=CardPicker::down;break;
+                    case 75:ch=CardPicker::left;break;case 77:ch=CardPicker::right;break;
+                    default:ch=-1;break;
+                    }
+                } else if(ch==27)ch=CardPicker::escape;
                 else if(ch>=32&&ch!=127){
                     const wchar_t w=static_cast<wchar_t>(ch);
                     char bytes[8]{};
@@ -174,26 +208,63 @@ struct LiveInput {
                 unsigned char byte=0;
                 if(::read(STDIN_FILENO,&byte,1)!=1)return false;
                 ch=byte;
-                if(ch==27){ // discard the rest of the escape sequence, e.g. a navigation key
-                    for(int i=0;i<8;i++){pollfd p{STDIN_FILENO,POLLIN,0};if(poll(&p,1,1)<=0||::read(STDIN_FILENO,&byte,1)!=1)break;}
-                    ch=-1;
+                if(ch==27){
+                    ch=CardPicker::escape;
+                    pollfd p1{STDIN_FILENO,POLLIN,0};
+                    if(poll(&p1,1,25)>0&&::read(STDIN_FILENO,&byte,1)==1&&(byte=='['||byte=='O')){
+                        pollfd p2{STDIN_FILENO,POLLIN,0};
+                        if(poll(&p2,1,25)>0&&::read(STDIN_FILENO,&byte,1)==1){
+                            switch(byte){
+                            case 'A':ch=CardPicker::up;break;case 'B':ch=CardPicker::down;break;
+                            case 'D':ch=CardPicker::left;break;case 'C':ch=CardPicker::right;break;
+                            default:ch=-1;break;
+                            }
+                        }
+                    }
                 }
-                if(ch>=32&&ch!=127)encoded+=static_cast<char>(ch);
+                if(ch>=32&&ch<=255&&ch!=127)encoded+=static_cast<char>(ch);
             }
 #endif
-            if(ch==13||ch==10){std::cout<<"\n"<<std::flush;return true;}
+            const bool logging=!CardPicker::logExcerpt(shown).empty();
+            if(ch==CardPicker::escape){picker.escapePicker();command.clear();shown=picker.basis;display();continue;}
+            if((ch==CardPicker::up||ch==CardPicker::down)&&!picker.pending.empty()&&command.empty()){
+                display(ch==CardPicker::up?-1:1);continue;
+            }
+            if(!logging&&ch>=CardPicker::up&&ch<=CardPicker::right&&command.empty()&&picker.pending.empty()){
+                picker.arrow(ch);display();continue;
+            }
+            if(ch==' '&&picker.opened&&command.empty()){picker.pick();display();continue;}
+            if(ch==7&&picker.admitsDoneKey()&&command.empty()&&!logging){
+                command=picker.finishPhase();
+                if(command.empty()){display();continue;}
+                std::cout<<"\n"<<std::flush;return true;
+            }
+            if((ch=='u'||ch=='U')&&picker.opened&&command.empty()){
+                command=picker.standalone();
+                if(command.empty()){display();continue;}
+                std::cout<<"\n"<<std::flush;return true;
+            }
+            if(ch==13||ch==10){
+                if(!logging&&picker.opened&&command.empty()){
+                    command=picker.command();
+                    if(command.empty()){display();continue;}
+                }
+                std::cout<<"\n"<<std::flush;return true;
+            }
             if(ch==3||((ch==4||ch==26)&&command.empty()))return false;
             if((ch==8||ch==127)&&!command.empty()){
                 std::size_t i=command.size()-1;
                 while(i>0&&(static_cast<unsigned char>(command[i])&0xc0)==0x80)--i;
                 command.erase(i);redraw();
             }else if(!encoded.empty()&&command.size()+encoded.size()<=max_command){
-                command+=encoded;redraw();
+                if(picker.opened){picker.cancel();command+=encoded;display();}
+                else {command+=encoded;redraw();}
             }
             if(std::chrono::steady_clock::now()>=due){
                 auto next=fetch();
                 if(!next.first)return false;
-                if(shown!=next.second){shown=std::move(next.second);display();}
+                const bool changed=picker.sync(next.second);
+                if(CardPicker::logExcerpt(shown).empty()&&(changed||picker.pending.empty())&&shown!=next.second){shown=std::move(next.second);display();}
                 due=std::chrono::steady_clock::now()+std::chrono::seconds(1);
             }
         }
@@ -203,6 +274,12 @@ struct LiveInput {
 template<class G> std::string answer(G& game,int p,const std::string& s) {
     if(s.empty()||s=="view")return game.view(p);
     if(!valid_input(s))return "指令过长或含不可用字符。\n"+game.view(p);
+    std::istringstream command(s);
+    std::string verb;
+    if(command>>verb&&verb=="log"){
+        try{return game.battleLog(s)+"\n"+game.view(p);}
+        catch(const std::runtime_error& error){return "未执行："+std::string(error.what())+"\n"+game.view(p);}
+    }
     try {
         const auto r=game.act(p,s);
         return (r.ok?std::string{}:"未执行：")+r.message+"\n"+game.view(p);
@@ -210,21 +287,28 @@ template<class G> std::string answer(G& game,int p,const std::string& s) {
 }
 template<class G> void local(G& game,bool scripts){
     int last=-1,previous=-1;
+    LiveInput input(!scripts);
+    std::string shown;
     for(;;) {
         int p=game.focused();
         if(p<0||p>1) { std::cout<<game.view(previous<0?0:previous)<<'\n';return; }
         previous=p;
-        if(!scripts&&p!=last) {
-            std::cout<<"\033[3J\033[2J\033[H\n请把终端交给玩家 "<<(p?'B':'A')<<"。按回车显示自己的牌。\n"<<std::flush;
-            std::string wait;if(!read_line(wait)||quit(wait))return;
+        if(p!=last) {
+            input.picker.reset();
+            shown=game.view(p);
+            if(!scripts) {
+                std::cout<<"\033[3J\033[2J\033[H";
+                std::string wait;
+                auto handoff=std::string("请把终端交给玩家 ")+(p?'B':'A')+"。按回车显示自己的牌。";
+                if(!input.line("",wait,handoff,[&]{return std::make_pair(true,handoff);})||quit(wait))return;
+            }
         }
         last=p;
-        std::cout<<game.view(p)<<"\n"<<(p?'B':'A')<<"> "<<std::flush;
-        std::string cmd;if(!read_line(cmd)||quit(cmd))return;
-        if(cmd.empty()||cmd=="view")continue;
-        if(!valid_input(cmd)) {std::cout<<"指令过长或含不可用字符。\n";continue;}
-        try { const auto r=game.act(p,cmd); if(!r.message.empty())std::cout<<(r.ok?"":"未执行：")<<r.message<<'\n'; }
-        catch(...) { std::cout<<"未执行：无法处理该指令。\n"; }
+        auto get_view=[&]{return std::make_pair(true,game.view(p));};
+        std::string cmd;if(!input.line(p?"B> ":"A> ",cmd,shown,get_view)||quit(cmd))return;
+        if(!valid_input(cmd)) {shown="指令过长或含不可用字符。\n"+game.view(p);continue;}
+        cmd=input.picker.accept(std::move(cmd));
+        shown=answer(game,p,cmd);input.picker.observe(cmd,shown);
     }
 }
 template<class G> void host(G& game,const std::string& port,const std::string& code,const std::string& bind_ip) {
@@ -286,7 +370,10 @@ template<class G> void host(G& game,const std::string& port,const std::string& c
             std::string cmd;if(!input.line("A> ",cmd,shown,refresh)||quit(cmd))break;
             if(!valid_input(cmd)){std::cout<<"指令过长或含不可用字符。\n";continue;}
             std::lock_guard<std::mutex> lock(guard);
+            input.picker.sync(header+game.view(0));
+            cmd=input.picker.accept(std::move(cmd));
             shown=header+answer(game,0,cmd);
+            input.picker.observe(cmd,shown);
         }
     } catch(...) {shut(peer.fd);guest.join();throw;}
     shut(peer.fd);guest.join();
@@ -311,9 +398,15 @@ void join(const std::string& ip,const std::string& port,const std::string& code)
     while(input.line("B> ",cmd,shown,refresh)){
         if(!valid_input(cmd)){std::cout<<"指令过长或含不可用字符。\n";continue;}
         if(quit(cmd)){put(sock.fd,cmd,max_command);break;}
+        if(cmd.empty()&&!input.picker.pending.empty()){
+            auto latest=refresh();if(!latest.first)break;
+            if(input.picker.sync(latest.second)){shown=std::move(latest.second);continue;}
+        }
+        cmd=input.picker.accept(std::move(cmd));
         auto next=exchange(cmd);
         if(!next.first)break;
         shown=std::move(next.second);
+        input.picker.observe(cmd,shown);
     }
     std::cout<<"已退出房间。\n";
 }
